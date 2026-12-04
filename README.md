@@ -22,7 +22,7 @@ Create a `.env` file in the root with the following variables:
 ```env
 OPENAI_API_KEY=your_openai_api_key
 LANGSMITH_API_KEY=your_langsmith_api_key
-````
+```
 
 ---
 
@@ -65,9 +65,9 @@ RAG-CHATBOT/
 
 ### 🔧 Prerequisites
 
-* Python 3.9+
-* OpenAI API Key
-* LangSmith API Key (optional)
+- Python 3.9+
+- OpenAI API Key
+- LangSmith API Key (optional)
 
 ### 🛠 Installation
 
@@ -109,9 +109,8 @@ RAG-CHATBOT/
    ```
 
 6. **Access the application**
-
-   * Streamlit UI: [http://localhost:8500](http://localhost:8500)
-   * Swagger Docs: [http://localhost:8000/docs](http://localhost:8000/docs)
+   - Streamlit UI: [http://localhost:8500](http://localhost:8500)
+   - Swagger Docs: [http://localhost:8000/docs](http://localhost:8000/docs)
 
 ---
 
@@ -182,9 +181,8 @@ print(chat_res.json())
    ```
 
 2. **Edit `.env` and add keys**
-
-   * Get your OpenAI API key from: [https://platform.openai.com/account/api-keys](https://platform.openai.com/account/api-keys)
-   * (Optional) Get LangSmith API key from: [https://smith.langchain.com/](https://smith.langchain.com/)
+   - Get your OpenAI API key from: [https://platform.openai.com/account/api-keys](https://platform.openai.com/account/api-keys)
+   - (Optional) Get LangSmith API key from: [https://smith.langchain.com/](https://smith.langchain.com/)
 
 3. **Keep `.env` private**
 
@@ -194,8 +192,8 @@ print(chat_res.json())
 
 ## 🔑 Required API Keys
 
-* **OPENAI\_API\_KEY**: Required for embeddings and completions
-* **LANGSMITH\_API\_KEY**: For request tracing and logging
+- **OPENAI_API_KEY**: Required for embeddings and completions
+- **LANGSMITH_API_KEY**: For request tracing and logging
 
 ---
 
@@ -242,11 +240,11 @@ See the full [LICENSE](LICENSE) file for more details.
 
 ## 🙏 Acknowledgments
 
-* Built with [LangChain](https://www.langchain.com/)
-* Vector storage by [ChromaDB](https://www.trychroma.com/)
-* UI by [Streamlit](https://streamlit.io/)
-* Backend by [FastAPI](https://fastapi.tiangolo.com/)
-* Observability via [LangSmith](https://smith.langchain.com/)
+- Built with [LangChain](https://www.langchain.com/)
+- Vector storage by [ChromaDB](https://www.trychroma.com/)
+- UI by [Streamlit](https://streamlit.io/)
+- Backend by [FastAPI](https://fastapi.tiangolo.com/)
+- Observability via [LangSmith](https://smith.langchain.com/)
 
 ---
 
@@ -254,6 +252,6 @@ See the full [LICENSE](LICENSE) file for more details.
 
 Have feedback, issues, or ideas?
 
-* Open an issue on GitHub
-* Submit a pull request
-* Contact the maintainer (krupalthakre2005@gmail.com)
+- Open an issue on GitHub
+- Submit a pull request
+- Contact the maintainer (khade2743@gmail.com)
