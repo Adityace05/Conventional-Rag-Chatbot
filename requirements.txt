@@ -1,11 +1,41 @@
+# LangChain ecosystem
 langchain
-langchain-openai
 langchain-core
-langchain_community
-docx2txt
+langchain-community
+langchain-google-genai
+google-genai
+langchain-chroma
+langchain-text-splitters
+langchain-classic
+
+# LLM and embeddings
+
+
+# Vector database
+chromadb
+
+# Document processing
 pypdf
-langchain_chroma
+docx2txt
+unstructured
 python-multipart
+
+# Backend
 fastapi
-uvicorn
+uvicorn[standard]
+pydantic
+python-dotenv
+
+# Frontend
 streamlit
+requests
+
+# Database
+# SQLite is included with Python
+
+# Monitoring
+langsmith
+
+# Testing
+pytest
+httpx

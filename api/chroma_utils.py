@@ -1,56 +1,250 @@
-from dotenv import load_dotenv
-load_dotenv()
-from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader, UnstructuredHTMLLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings
-from langchain_chroma import Chroma
-from typing import List
-from langchain_core.documents import Document
 import os
+import logging
 
-# Initialize text splitter and embedding function
-text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200, length_function=len)
-embedding_function = OpenAIEmbeddings()
+from pathlib import Path
+from typing import List, Optional
 
-# Initialize Chroma vector store
-vectorstore = Chroma(persist_directory="./chroma_db", embedding_function=embedding_function)
+from dotenv import load_dotenv
 
-def load_and_split_document(file_path: str) -> List[Document]:
-    if file_path.endswith('.pdf'):
-        loader = PyPDFLoader(file_path)
-    elif file_path.endswith('.docx'):
-        loader = Docx2txtLoader(file_path)
-    elif file_path.endswith('.html'):
-        loader = UnstructuredHTMLLoader(file_path)
+from langchain_core.documents import Document
+
+from langchain_community.document_loaders import (
+    PyPDFLoader,
+    Docx2txtLoader,
+    UnstructuredHTMLLoader,
+)
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+from langchain_chroma import Chroma
+
+# ============================================================
+# 1. ENVIRONMENT CONFIGURATION
+# ============================================================
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+
+CHROMA_DB_PATH = BASE_DIR / "chroma_db"
+
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
+
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", 1000))
+
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", 200))
+
+COLLECTION_NAME = "rag_documents"
+
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+
+if not GOOGLE_API_KEY:
+    raise EnvironmentError(
+        "GOOGLE_API_KEY not found. Please configure it in your .env file."
+    )
+
+
+# ============================================================
+# 2. LOGGING CONFIGURATION
+# ============================================================
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# 3. TEXT SPLITTER
+# ============================================================
+
+
+def get_text_splitter(
+    chunk_size: Optional[int] = None, chunk_overlap: Optional[int] = None
+):
+
+    size = chunk_size if chunk_size is not None else CHUNK_SIZE
+
+    overlap = chunk_overlap if chunk_overlap is not None else CHUNK_OVERLAP
+
+    if size <= 0:
+        raise ValueError("CHUNK_SIZE must be positive.")
+
+    if overlap < 0 or overlap >= size:
+        raise ValueError(
+            "CHUNK_OVERLAP must be non-negative and smaller than CHUNK_SIZE."
+        )
+
+    return RecursiveCharacterTextSplitter(
+        chunk_size=size,
+        chunk_overlap=overlap,
+        length_function=len,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+
+
+# ============================================================
+# 4. GEMINI EMBEDDING MODEL
+# ============================================================
+
+embedding_function = GoogleGenerativeAIEmbeddings(
+    model=EMBEDDING_MODEL, google_api_key=GOOGLE_API_KEY
+)
+
+
+# ============================================================
+# 5. CHROMADB VECTOR DATABASE
+# ============================================================
+
+CHROMA_DB_PATH.mkdir(parents=True, exist_ok=True)
+
+vectorstore = Chroma(
+    collection_name=COLLECTION_NAME,
+    persist_directory=str(CHROMA_DB_PATH),
+    embedding_function=embedding_function,
+)
+
+
+# ============================================================
+# 6. DOCUMENT LOADER
+# ============================================================
+
+
+def load_document(file_path: str) -> List[Document]:
+
+    file_path = Path(file_path)
+
+    if not file_path.exists():
+        raise FileNotFoundError(f"Document not found: {file_path}")
+
+    extension = file_path.suffix.lower()
+
+    if extension == ".pdf":
+
+        loader = PyPDFLoader(str(file_path))
+
+    elif extension == ".docx":
+
+        loader = Docx2txtLoader(str(file_path))
+
+    elif extension == ".html":
+
+        loader = UnstructuredHTMLLoader(str(file_path))
+
     else:
-        raise ValueError(f"Unsupported file type: {file_path}")
+
+        raise ValueError(f"Unsupported file format: {extension}")
 
     documents = loader.load()
-    return text_splitter.split_documents(documents)
+
+    if not documents:
+        raise ValueError("No content extracted from document.")
+
+    logger.info("Document loaded successfully: %s", file_path.name)
+
+    return documents
+
+
+# ============================================================
+# 7. DOCUMENT CHUNKING
+# ============================================================
+
+
+def load_and_split_document(
+    file_path: str,
+    chunk_size: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
+) -> List[Document]:
+
+    documents = load_document(file_path)
+
+    splitter = get_text_splitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
+    chunks = splitter.split_documents(documents)
+
+    if not chunks:
+        raise ValueError("Document splitting generated no chunks.")
+
+    logger.info(
+        "Document processed | File: %s | Pages: %d | Chunks: %d",
+        file_path,
+        len(documents),
+        len(chunks),
+    )
+
+    return chunks
+
+
+# ============================================================
+# 8. INDEX DOCUMENT INTO CHROMADB
+# ============================================================
+
 
 def index_document_to_chroma(file_path: str, file_id: int) -> bool:
+
     try:
-        splits = load_and_split_document(file_path)
 
-        # Add metadata to each split
-        for split in splits:
-            split.metadata['file_id'] = file_id
+        chunks = load_and_split_document(file_path)
 
-        vectorstore.add_documents(splits)
+        # Attach metadata to every chunk.
+        for index, chunk in enumerate(chunks):
+
+            chunk.metadata.update(
+                {
+                    "file_id": file_id,
+                    "source": Path(file_path).name,
+                    "chunk_index": index,
+                }
+            )
+
+        # Generate embeddings and store in ChromaDB.
+        vectorstore.add_documents(chunks)
+
+        logger.info(
+            "Document indexed successfully | File ID: %s | Chunks: %d",
+            file_id,
+            len(chunks),
+        )
+
         return True
-    except Exception as e:
-        print(f"Error indexing document: {e}")
+
+    except Exception:
+
+        logger.exception("Document indexing failed | File ID: %s", file_id)
+
         return False
-    
-def delete_doc_from_chroma(file_id: int):
-    try:
-        docs = vectorstore.get(where={"file_id": file_id})
-        print(f"Found {len(docs['ids'])} document chunks for file_id {file_id}")
 
-        vectorstore._collection.delete(where={"file_id": file_id})
-        print(f"Deleted all documents with file_id {file_id}")
+
+# ============================================================
+# 9. DELETE DOCUMENT FROM CHROMADB
+# ============================================================
+
+
+def delete_doc_from_chroma(file_id: int) -> bool:
+
+    try:
+
+        existing_documents = vectorstore.get(where={"file_id": file_id})
+
+        document_ids = existing_documents.get("ids", [])
+
+        if not document_ids:
+
+            logger.warning("No chunks found for File ID: %s", file_id)
+
+            return False
+
+        vectorstore.delete(ids=document_ids)
+
+        logger.info(
+            "Document deleted successfully | File ID: %s | Chunks: %d",
+            file_id,
+            len(document_ids),
+        )
 
         return True
-    except Exception as e:
-        print(f"Error deleting document with file_id {file_id} from Chroma: {str(e)}")
+
+    except Exception:
+
+        logger.exception("Document deletion failed | File ID: %s", file_id)
+
         return False
