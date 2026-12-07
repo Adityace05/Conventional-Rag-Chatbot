@@ -1,0 +1,218 @@
+{
+    "dataset_name": "DIEM RAG Retrieval Evaluation",
+    "description": "Expanded evaluation dataset covering all six sections of the DIEM research proposal.",
+    "file_id": 1,
+    "questions": [
+        {
+            "id": "Q01",
+            "question": "What are the main components of the original DIEM architecture?",
+            "relevant_chunk_ids": [
+                0
+            ]
+        },
+        {
+            "id": "Q02",
+            "question": "How does DIEM represent user and video attributes?",
+            "relevant_chunk_ids": [
+                0
+            ]
+        },
+        {
+            "id": "Q03",
+            "question": "How does user-conditioned video representation work in DIEM?",
+            "relevant_chunk_ids": [
+                0
+            ]
+        },
+        {
+            "id": "Q04",
+            "question": "How does DIEM model temporal user interests?",
+            "relevant_chunk_ids": [
+                0
+            ]
+        },
+        {
+            "id": "Q05",
+            "question": "What is the role of latent engagement modelling in DIEM?",
+            "relevant_chunk_ids": [
+                0
+            ]
+        },
+        {
+            "id": "Q06",
+            "question": "What is the video lifecycle and novelty-aware modelling research gap?",
+            "relevant_chunk_ids": [
+                4
+            ]
+        },
+        {
+            "id": "Q07",
+            "question": "Why is video age important for modelling user engagement?",
+            "relevant_chunk_ids": [
+                4
+            ]
+        },
+        {
+            "id": "Q08",
+            "question": "How is video age calculated for each user interaction?",
+            "relevant_chunk_ids": [
+                4
+            ]
+        },
+        {
+            "id": "Q09",
+            "question": "Which dataset fields are required to calculate video age?",
+            "relevant_chunk_ids": [
+                4
+            ]
+        },
+        {
+            "id": "Q10",
+            "question": "How is the video age feature encoded before being integrated into DIEM?",
+            "relevant_chunk_ids": [
+                4
+            ]
+        },
+        {
+            "id": "Q11",
+            "question": "What is exposure-context-aware modelling?",
+            "relevant_chunk_ids": [
+                8
+            ]
+        },
+        {
+            "id": "Q12",
+            "question": "What is the meaning of the is_rand field in the interaction log?",
+            "relevant_chunk_ids": [
+                8
+            ]
+        },
+        {
+            "id": "Q13",
+            "question": "How is the tab feature used in the proposed exposure-context branch?",
+            "relevant_chunk_ids": [
+                8
+            ]
+        },
+        {
+            "id": "Q14",
+            "question": "How are is_rand and tab combined to create the exposure context vector?",
+            "relevant_chunk_ids": [
+                8
+            ]
+        },
+        {
+            "id": "Q15",
+            "question": "Why does exposure-context modelling not automatically solve causal bias?",
+            "relevant_chunk_ids": [
+                8
+            ]
+        },
+        {
+            "id": "Q16",
+            "question": "What is calendar-time-conditioned interest modelling?",
+            "relevant_chunk_ids": [
+                12
+            ]
+        },
+        {
+            "id": "Q17",
+            "question": "How is calendar time different from elapsed time between interactions?",
+            "relevant_chunk_ids": [
+                12
+            ]
+        },
+        {
+            "id": "Q18",
+            "question": "How are hour and weekday derived from the interaction timestamp?",
+            "relevant_chunk_ids": [
+                12
+            ]
+        },
+        {
+            "id": "Q19",
+            "question": "Why is cyclic encoding used for the hour-of-day feature?",
+            "relevant_chunk_ids": [
+                12
+            ]
+        },
+        {
+            "id": "Q20",
+            "question": "What are the limitations of calendar-time modelling in this proposal?",
+            "relevant_chunk_ids": [
+                12
+            ]
+        },
+        {
+            "id": "Q21",
+            "question": "What are the three additional context branches in the integrated DIEM architecture?",
+            "relevant_chunk_ids": [
+                16
+            ]
+        },
+        {
+            "id": "Q22",
+            "question": "Which input features are used by the video lifecycle branch?",
+            "relevant_chunk_ids": [
+                16
+            ]
+        },
+        {
+            "id": "Q23",
+            "question": "How are the three context vectors combined in the integrated architecture?",
+            "relevant_chunk_ids": [
+                16
+            ]
+        },
+        {
+            "id": "Q24",
+            "question": "How does the integrated architecture preserve the original DIEM backbone?",
+            "relevant_chunk_ids": [
+                16
+            ]
+        },
+        {
+            "id": "Q25",
+            "question": "What is the role of the causal Transformer in the integrated architecture?",
+            "relevant_chunk_ids": [
+                16
+            ]
+        },
+        {
+            "id": "Q26",
+            "question": "What are the E0 to E5 experiments proposed for evaluating the extended DIEM model?",
+            "relevant_chunk_ids": [
+                20
+            ]
+        },
+        {
+            "id": "Q27",
+            "question": "Which metrics are recommended for evaluating next-item recommendation?",
+            "relevant_chunk_ids": [
+                20
+            ]
+        },
+        {
+            "id": "Q28",
+            "question": "How should engagement prediction performance be evaluated?",
+            "relevant_chunk_ids": [
+                20
+            ]
+        },
+        {
+            "id": "Q29",
+            "question": "What safeguards are recommended to prevent future information leakage?",
+            "relevant_chunk_ids": [
+                20
+            ]
+        },
+        {
+            "id": "Q30",
+            "question": "Why should exposure-context modelling not be described as causal debiasing?",
+            "relevant_chunk_ids": [
+                11,
+                8
+            ]
+        }
+    ]
+}

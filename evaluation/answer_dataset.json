@@ -1,0 +1,247 @@
+[
+    {
+        "id": "Q01",
+        "question": "What is DIEM, and what theoretical framework is it based on?",
+        "reference_answer": "DIEM stands for Dynamic Interest and Engagement Model. It is designed to model evolving user interests and engagement on short-video sharing platforms and is grounded in the Stimulus–Organism–Response framework. Recommended videos act as stimuli, latent engagement states represent the organism, and observed user feedback represents the response.",
+        "relevant_chunk_ids": [
+            0
+        ]
+    },
+    {
+        "id": "Q02",
+        "question": "What are the main components of the original DIEM architecture?",
+        "reference_answer": "The original DIEM architecture includes user and video representation learning, user-conditioned video cross-attention, elapsed-time encoding, a causal Transformer for sequential interest modelling, latent engagement modelling using a generative latent-state module and amortized inference, and gated fusion for next-item prediction.",
+        "relevant_chunk_ids": [
+            0
+        ]
+    },
+    {
+        "id": "Q03",
+        "question": "How does DIEM generate personalised video representations?",
+        "reference_answer": "DIEM uses user-conditioned cross-attention. Video representations act as queries, while user representations act as keys and values. This produces personalised video representations conditioned on the user's characteristics.",
+        "relevant_chunk_ids": [
+            0
+        ]
+    },
+    {
+        "id": "Q04",
+        "question": "How does DIEM model temporal user interests?",
+        "reference_answer": "DIEM encodes elapsed time between consecutive interactions and uses a causal Transformer to model the interaction sequence. The causal mask prevents future interaction information from influencing the current representation.",
+        "relevant_chunk_ids": [
+            0
+        ]
+    },
+    {
+        "id": "Q05",
+        "question": "How does the original DIEM model represent latent user engagement?",
+        "reference_answer": "DIEM uses a deep generative latent-state module and a bidirectional self-attention amortized inference network to infer continuous engagement states from contextual representations and observed feedback. A gated fusion module combines the latent engagement state with causal context for prediction.",
+        "relevant_chunk_ids": [
+            0
+        ]
+    },
+    {
+        "id": "Q06",
+        "question": "What is the first research gap identified relative to DIEM?",
+        "reference_answer": "The first gap is explicit video lifecycle and novelty modelling. Although DIEM uses video attributes and dynamic statistics, it does not explicitly model item birth and novelty decay or represent a video's age at the exact time of each interaction.",
+        "relevant_chunk_ids": [
+            4
+        ]
+    },
+    {
+        "id": "Q07",
+        "question": "How can video age be calculated for an interaction?",
+        "reference_answer": "Video age can be calculated using the video's upload date and the interaction timestamp: Age(v,t) = max(0, InteractionDate(t) − upload_dt(v)). The proposal recommends applying log(1 + age), standardising the value, and passing it through a small MLP to obtain an age embedding.",
+        "relevant_chunk_ids": [
+            4
+        ]
+    },
+    {
+        "id": "Q08",
+        "question": "Which dataset fields are required for video lifecycle modelling?",
+        "reference_answer": "The required fields are upload_dt from video_features_basic.csv and video_id and time_ms from the interaction log. These fields allow the system to calculate the age of a video at each user interaction.",
+        "relevant_chunk_ids": [
+            4
+        ]
+    },
+    {
+        "id": "Q09",
+        "question": "How should the video-age representation be integrated into DIEM?",
+        "reference_answer": "A video-age encoder produces an age embedding from the calculated video age. This representation is fused with the existing video or interaction representation before DIEM's sequential modelling module, while retaining the original DIEM backbone.",
+        "relevant_chunk_ids": [
+            4
+        ]
+    },
+    {
+        "id": "Q10",
+        "question": "How should the contribution of video lifecycle modelling be evaluated?",
+        "reference_answer": "Compare the original DIEM baseline with DIEM augmented by the lifecycle branch. Evaluate overall performance and performance across video-age groups, particularly newly uploaded, relatively recent, and older videos. Use consistent chronological splits and avoid future information when calculating video age.",
+        "relevant_chunk_ids": [
+            4
+        ]
+    },
+    {
+        "id": "Q11",
+        "question": "What is the second research gap identified in the proposal?",
+        "reference_answer": "The second gap is exposure-context-aware modelling. DIEM models user–video interactions and feedback but does not explicitly represent the recommendation scenario or exposure context in which a video is shown to a user.",
+        "relevant_chunk_ids": [
+            8
+        ]
+    },
+    {
+        "id": "Q12",
+        "question": "Which dataset fields are used for exposure-context modelling?",
+        "reference_answer": "The proposal uses is_rand, which indicates a random-exposure source, and tab, which represents the interaction or recommendation scenario. Both fields are available in the interaction log.",
+        "relevant_chunk_ids": [
+            9
+        ]
+    },
+    {
+        "id": "Q13",
+        "question": "How should is_rand and tab be encoded in the proposed architecture?",
+        "reference_answer": "The proposal recommends encoding tab using an embedding layer and is_rand using a linear layer. Their representations are concatenated and projected to the DIEM model dimension to produce an exposure-context representation.",
+        "relevant_chunk_ids": [
+            10
+        ]
+    },
+    {
+        "id": "Q14",
+        "question": "How can the exposure-context branch be evaluated?",
+        "reference_answer": "Compare the original DIEM model with a version augmented by the exposure-context branch. Evaluate whether is_rand and tab improve prediction and calibration across exposure scenarios, including subgroup analysis across recommendation tabs and random versus non-random subsets.",
+        "relevant_chunk_ids": [
+            10
+        ]
+    },
+    {
+        "id": "Q15",
+        "question": "Why should exposure-context modelling not be described as causal debiasing?",
+        "reference_answer": "The interaction log contains logged context fields, but these do not necessarily represent every impression. The is_rand field alone does not prove randomized assignment or establish a valid propensity mechanism. Without impression-level logs and a verified assignment mechanism, conclusions should be limited to context-conditioned prediction rather than causal debiasing or unbiased exposure correction.",
+        "relevant_chunk_ids": [
+            11,
+            8
+        ]
+    },
+    {
+        "id": "Q16",
+        "question": "What is the third research gap identified in the proposal?",
+        "reference_answer": "The third gap is calendar-time-conditioned interest modelling. DIEM models elapsed time between consecutive interactions but does not explicitly describe a dedicated representation of calendar context such as the hour of the day or day of the week.",
+        "relevant_chunk_ids": [
+            12
+        ]
+    },
+    {
+        "id": "Q17",
+        "question": "Which fields are used to derive calendar-time features?",
+        "reference_answer": "The primary field is time_ms from the interaction log. The date and hourmin fields are used to cross-check timestamp conversion and validate the derived calendar information. User and video identifiers are used to align the features with the correct interaction.",
+        "relevant_chunk_ids": [
+            12
+        ]
+    },
+    {
+        "id": "Q18",
+        "question": "How should hour of day be encoded in the calendar-time branch?",
+        "reference_answer": "The proposal recommends cyclic encoding of hour h using sin(2πh/24) and cos(2πh/24). This preserves the circular relationship between times such as 23:00 and 00:00.",
+        "relevant_chunk_ids": [
+            13
+        ]
+    },
+    {
+        "id": "Q19",
+        "question": "Why is calendar time different from elapsed time between interactions?",
+        "reference_answer": "Elapsed time measures the interval between consecutive interactions, whereas calendar time represents when an interaction occurs, such as its hour or weekday. Two interactions can have the same elapsed interval but occur at different times of day, potentially corresponding to different engagement patterns.",
+        "relevant_chunk_ids": [
+            12,
+            13
+        ]
+    },
+    {
+        "id": "Q20",
+        "question": "What limitation should be considered when evaluating calendar-time features?",
+        "reference_answer": "The dataset covers approximately two weeks, so weekday-related findings should be treated as preliminary. The proposal also recommends validating time_ms against date and hourmin and checking whether calendar features add value beyond elapsed-time modelling.",
+        "relevant_chunk_ids": [
+            15
+        ]
+    },
+    {
+        "id": "Q21",
+        "question": "What is the main idea behind the integrated DIEM architecture?",
+        "reference_answer": "The integrated architecture retains the original DIEM backbone and adds three event-aligned context branches: video lifecycle age, exposure context, and calendar-time context. Their representations enrich each user–video interaction token before sequential interest modelling.",
+        "relevant_chunk_ids": [
+            16
+        ]
+    },
+    {
+        "id": "Q22",
+        "question": "What information enters the three additional context branches?",
+        "reference_answer": "The lifecycle branch uses upload_dt, interaction time_ms, and video_id. The exposure branch uses is_rand and tab. The calendar branch uses time_ms, with date and hourmin for validation.",
+        "relevant_chunk_ids": [
+            16
+        ]
+    },
+    {
+        "id": "Q23",
+        "question": "How are the three context representations combined?",
+        "reference_answer": "The lifecycle, exposure, and calendar branches produce z_age, z_ctx, and z_cal. These representations are projected to a shared model dimension and combined using concatenation with an MLP or gated fusion to produce an additional context representation.",
+        "relevant_chunk_ids": [
+            16,
+            18
+        ]
+    },
+    {
+        "id": "Q24",
+        "question": "How does the integrated architecture preserve the original DIEM backbone?",
+        "reference_answer": "It retains the original user and video encoders, user-conditioned cross-attention, elapsed-time embedding, causal Transformer, amortized inference, latent engagement modelling, gated fusion, and next-video prediction. The three proposed context branches enrich the interaction input rather than replacing these original components.",
+        "relevant_chunk_ids": [
+            16,
+            18
+        ]
+    },
+    {
+        "id": "Q25",
+        "question": "How does the integrated model process an interaction event?",
+        "reference_answer": "It first encodes user and video features through the original DIEM encoders and applies user-conditioned cross-attention. It then computes video age, encodes exposure context, and derives calendar features. The resulting context vectors are fused with the interaction representation, combined with elapsed-time information, and passed through the causal Transformer and DIEM engagement-modelling components for prediction.",
+        "relevant_chunk_ids": [
+            18
+        ]
+    },
+    {
+        "id": "Q26",
+        "question": "What experiments are proposed to evaluate the extensions?",
+        "reference_answer": "The proposed experiments are E0: original DIEM baseline; E1: DIEM with lifecycle modelling; E2: DIEM with exposure context; E3: DIEM with calendar context; E4: DIEM with all three branches; and E5: ablations of the combined model.",
+        "relevant_chunk_ids": [
+            20
+        ]
+    },
+    {
+        "id": "Q27",
+        "question": "Which metrics are proposed for next-item ranking and engagement prediction?",
+        "reference_answer": "For next-item ranking, the proposal recommends Hit@K, NDCG@K, and MRR. For engagement prediction, it recommends MAE or RMSE for watch time or watch ratio, and AUC, AUPRC, and calibration measures for binary labels when included.",
+        "relevant_chunk_ids": [
+            20
+        ]
+    },
+    {
+        "id": "Q28",
+        "question": "How should data leakage be prevented when constructing video-age features?",
+        "reference_answer": "Use chronological splits and calculate video age only from the upload date and interaction timestamp available at prediction time. Do not use later interactions or future-derived information to construct features for earlier events.",
+        "relevant_chunk_ids": [
+            21
+        ]
+    },
+    {
+        "id": "Q29",
+        "question": "Why should monthly video statistics not automatically be treated as daily historical features?",
+        "reference_answer": "The supplied documentation describes video_features_statistic.csv as containing one-month average statistics. These values should not be treated as a daily time series or used as month-end aggregates to predict earlier events unless their availability at the prediction time is verified.",
+        "relevant_chunk_ids": [
+            22
+        ]
+    },
+    {
+        "id": "Q30",
+        "question": "What are the main validity safeguards for the proposed research?",
+        "reference_answer": "The proposal recommends chronological splits to prevent future-information leakage, timestamp validation using time_ms, date, and hourmin, careful treatment of monthly video statistics, avoiding use of target-event feedback as an input, restricting exposure conclusions to context-conditioned prediction without verified assignment information, and validating joins between interaction logs and video metadata.",
+        "relevant_chunk_ids": [
+            20,
+            23
+        ]
+    }
+]
