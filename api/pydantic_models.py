@@ -1,8 +1,8 @@
-from enum import Enum
 from datetime import datetime
-from typing import Optional, Any, Literal
+from enum import Enum
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 # ============================================================
 # 1. MODEL CONFIGURATION
@@ -35,37 +35,43 @@ class QueryInput(BaseModel):
         ...,
         min_length=1,
         max_length=10000,
-        description="User's question",
+        description="Question asked by the user.",
+        examples=["What are the main findings in this document?"],
     )
 
     session_id: Optional[str] = Field(
         default=None,
-        description="Conversation session identifier",
+        max_length=128,
+        description="Existing conversation session ID. "
+        "Leave empty to create a new session.",
     )
 
     model: ModelName = Field(
         default=ModelName.GEMINI_2_5_FLASH,
-        description="Gemini model used for generation",
+        description="LLM used to generate the response.",
     )
 
     retrieval_strategy: RetrievalStrategy = Field(
         default="mmr",
-        description="Document retrieval strategy",
+        description="Strategy used to retrieve relevant document chunks.",
     )
 
     top_k: int = Field(
         default=4,
         ge=1,
         le=20,
-        description="Number of document chunks to retrieve",
+        description="Number of document chunks returned by retrieval.",
     )
 
     metadata_filter: Optional[dict[str, Any]] = Field(
         default=None,
-        description="Optional ChromaDB metadata filter",
+        description="Optional metadata filter passed to ChromaDB.",
     )
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        extra="forbid",
+    )
 
 
 # ============================================================
@@ -74,10 +80,27 @@ class QueryInput(BaseModel):
 
 
 class SourceInfo(BaseModel):
-    filename: str
-    page: Optional[int] = None
-    chunk_index: Optional[int] = None
-    content: str
+    filename: str = Field(
+        ...,
+        description="Name of the source document.",
+    )
+
+    page: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Page number of the source, when available.",
+    )
+
+    chunk_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Index of the retrieved chunk.",
+    )
+
+    content: str = Field(
+        ...,
+        description="Text content of the retrieved chunk.",
+    )
 
 
 # ============================================================
@@ -86,15 +109,30 @@ class SourceInfo(BaseModel):
 
 
 class QueryResponse(BaseModel):
-    answer: str
-    session_id: str
-    model: ModelName
+    answer: str = Field(
+        ...,
+        description="Generated answer to the user's question.",
+    )
 
-    sources: list[SourceInfo] = Field(default_factory=list)
+    session_id: str = Field(
+        ...,
+        description="Conversation session identifier.",
+    )
+
+    model: ModelName = Field(
+        ...,
+        description="Model used to generate the answer.",
+    )
+
+    sources: list[SourceInfo] = Field(
+        default_factory=list,
+        description="Source chunks used to generate the answer.",
+    )
 
     retrieved_chunks: int = Field(
         default=0,
         ge=0,
+        description="Total number of chunks retrieved.",
     )
 
 
@@ -104,13 +142,38 @@ class QueryResponse(BaseModel):
 
 
 class DocumentInfo(BaseModel):
-    id: int
-    filename: str
-    upload_timestamp: datetime
+    id: int = Field(
+        ...,
+        gt=0,
+        description="Unique document ID.",
+    )
 
-    status: Optional[str] = None
-    total_chunks: Optional[int] = None
-    file_size: Optional[int] = None
+    filename: str = Field(
+        ...,
+        description="Original uploaded filename.",
+    )
+
+    upload_timestamp: datetime = Field(
+        ...,
+        description="Document upload timestamp.",
+    )
+
+    status: Optional[str] = Field(
+        default=None,
+        description="Document indexing status.",
+    )
+
+    total_chunks: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Number of chunks indexed.",
+    )
+
+    file_size: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Document size in bytes.",
+    )
 
 
 # ============================================================
@@ -122,7 +185,12 @@ class DeleteFileRequest(BaseModel):
     file_id: int = Field(
         ...,
         gt=0,
-        description="ID of the document to delete",
+        description="ID of the document to delete.",
+        examples=[1],
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
     )
 
 
@@ -132,11 +200,32 @@ class DeleteFileRequest(BaseModel):
 
 
 class DocumentUploadResponse(BaseModel):
-    message: str
-    file_id: int
-    filename: str
-    status: str
-    total_chunks: Optional[int] = None
+    message: str = Field(
+        ...,
+        description="Upload operation result message.",
+    )
+
+    file_id: int = Field(
+        ...,
+        gt=0,
+        description="Unique ID assigned to the uploaded document.",
+    )
+
+    filename: str = Field(
+        ...,
+        description="Original uploaded filename.",
+    )
+
+    status: str = Field(
+        ...,
+        description="Document indexing status.",
+    )
+
+    total_chunks: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Number of chunks created during indexing.",
+    )
 
 
 # ============================================================
@@ -145,5 +234,12 @@ class DocumentUploadResponse(BaseModel):
 
 
 class ErrorResponse(BaseModel):
-    detail: str
-    error_code: Optional[str] = None
+    detail: str = Field(
+        ...,
+        description="Description of the error.",
+    )
+
+    error_code: Optional[str] = Field(
+        default=None,
+        description="Optional machine-readable error code.",
+    )

@@ -1,8 +1,7 @@
+import logging
 import os
 import re
-import logging
-
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from rank_bm25 import BM25Okapi
@@ -31,12 +30,17 @@ logger = logging.getLogger(__name__)
 
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+LLM_MODEL = os.getenv(
+    "LLM_MODEL",
+    "gemini-2.5-flash",
+)
 
-RETRIEVAL_STRATEGY = os.getenv("RETRIEVAL_STRATEGY", "mmr")
+RETRIEVAL_STRATEGY = os.getenv(
+    "RETRIEVAL_STRATEGY",
+    "mmr",
+)
 
 TOP_K = int(os.getenv("TOP_K", "8"))
-
 FETCH_K = int(os.getenv("FETCH_K", "20"))
 
 LAMBDA_MULT = float(os.getenv("LAMBDA_MULT", "0.5"))
@@ -87,7 +91,7 @@ if HYBRID_SEMANTIC_WEIGHT < 0 or HYBRID_BM25_WEIGHT < 0:
     raise ValueError("Hybrid weights cannot be negative.")
 
 if HYBRID_SEMANTIC_WEIGHT + HYBRID_BM25_WEIGHT <= 0:
-    raise ValueError("At least one hybrid weight must be positive.")
+    raise ValueError("At least one hybrid retrieval weight must be positive.")
 
 if RETRIEVAL_STRATEGY not in SUPPORTED_RETRIEVAL_STRATEGIES:
     raise ValueError(f"Unsupported retrieval strategy: {RETRIEVAL_STRATEGY}")
@@ -99,17 +103,16 @@ if RETRIEVAL_STRATEGY not in SUPPORTED_RETRIEVAL_STRATEGIES:
 
 
 def get_llm(model: Optional[str] = None):
+    """Initialize the configured Gemini chat model."""
 
     selected_model = model or LLM_MODEL
 
     if not selected_model.startswith("gemini-"):
-
         logger.warning(
-            "Unsupported model '%s'. Using '%s'.",
+            "Unsupported model '%s'. Falling back to '%s'.",
             selected_model,
             LLM_MODEL,
         )
-
         selected_model = LLM_MODEL
 
     return ChatGoogleGenerativeAI(
@@ -127,6 +130,7 @@ def get_llm(model: Optional[str] = None):
 def normalize_metadata_filter(
     metadata_filter: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
+    """Normalize optional ChromaDB metadata filters."""
 
     if metadata_filter is None:
         return None
@@ -153,13 +157,16 @@ def get_retriever(
     top_k: Optional[int] = None,
     metadata_filter: Optional[dict] = None,
 ):
+    """Create a ChromaDB retriever for the selected strategy."""
 
     strategy = strategy or RETRIEVAL_STRATEGY
-
     k = top_k if top_k is not None else TOP_K
 
     if strategy not in SUPPORTED_RETRIEVAL_STRATEGIES:
         raise ValueError(f"Unsupported retrieval strategy: {strategy}")
+
+    if strategy == "hybrid":
+        raise ValueError("Hybrid retrieval is handled by hybrid_search().")
 
     if k <= 0:
         raise ValueError("top_k must be positive.")
@@ -172,14 +179,12 @@ def get_retriever(
         search_kwargs["filter"] = clean_filter
 
     if strategy == "similarity":
-
         return vectorstore.as_retriever(
             search_type="similarity",
             search_kwargs=search_kwargs,
         )
 
     if strategy == "mmr":
-
         search_kwargs.update(
             {
                 "fetch_k": max(FETCH_K, k),
@@ -193,7 +198,6 @@ def get_retriever(
         )
 
     if strategy == "similarity_score_threshold":
-
         search_kwargs["score_threshold"] = SIMILARITY_THRESHOLD
 
         return vectorstore.as_retriever(
@@ -201,7 +205,7 @@ def get_retriever(
             search_kwargs=search_kwargs,
         )
 
-    return None
+    raise ValueError(f"Unsupported retrieval strategy: {strategy}")
 
 
 # ============================================================
@@ -210,6 +214,7 @@ def get_retriever(
 
 
 def tokenize_text(text: str) -> List[str]:
+    """Tokenize text for BM25 keyword retrieval."""
 
     return re.findall(
         r"\b[a-zA-Z0-9_]+\b",
@@ -218,6 +223,7 @@ def tokenize_text(text: str) -> List[str]:
 
 
 def get_document_identifier(document: Document):
+    """Create a stable identifier for a retrieved document chunk."""
 
     metadata = document.metadata
 
@@ -226,14 +232,19 @@ def get_document_identifier(document: Document):
         metadata.get("chunk_index"),
         metadata.get("source"),
         metadata.get("page"),
+        document.page_content,
     )
 
 
 def reciprocal_rank_fusion(
-    semantic_results,
-    keyword_results,
-    limit,
-):
+    semantic_results: List[Document],
+    keyword_results: List[Document],
+    limit: int,
+) -> List[Document]:
+    """
+    Combine semantic and keyword rankings using
+    weighted Reciprocal Rank Fusion.
+    """
 
     scores = {}
     documents = {}
@@ -249,7 +260,7 @@ def reciprocal_rank_fusion(
 
             identifier = get_document_identifier(document)
 
-            scores[identifier] = scores.get(identifier, 0) + (weight / (RRF_K + rank))
+            scores[identifier] = scores.get(identifier, 0.0) + weight / (RRF_K + rank)
 
             documents[identifier] = document
 
@@ -266,44 +277,67 @@ def hybrid_search(
     query: str,
     top_k: int,
     metadata_filter: Optional[dict] = None,
-):
+) -> List[Document]:
+    """
+    Perform semantic and BM25 retrieval, then combine
+    both rankings using Reciprocal Rank Fusion.
+
+    Note: BM25 currently builds its corpus from the stored
+    ChromaDB collection. This is suitable for smaller
+    collections but may require a dedicated sparse index
+    as the document collection grows.
+    """
+
+    if not query or not query.strip():
+        return []
+
+    if top_k <= 0:
+        raise ValueError("top_k must be positive.")
 
     logger.info("Starting hybrid retrieval.")
 
     clean_filter = normalize_metadata_filter(metadata_filter)
 
+    # Semantic retrieval.
     semantic_results = vectorstore.similarity_search(
         query,
         k=top_k,
         filter=clean_filter,
     )
 
-    collection_data = vectorstore.get(
-        where=clean_filter,
-        include=["documents", "metadatas"],
-    )
+    # Retrieve stored document text and metadata for BM25.
+    collection_kwargs = {
+        "include": ["documents", "metadatas"],
+    }
 
-    documents = collection_data.get("documents", [])
-    metadatas = collection_data.get("metadatas", [])
+    if clean_filter:
+        collection_kwargs["where"] = clean_filter
+
+    collection_data = vectorstore.get(**collection_kwargs)
+
+    documents = collection_data.get("documents") or []
+    metadatas = collection_data.get("metadatas") or []
 
     if not documents:
-        return semantic_results
+        logger.info("No documents available for BM25 retrieval.")
+        return semantic_results[:top_k]
 
-    corpus = [tokenize_text(document) for document in documents]
+    corpus = [tokenize_text(document or "") for document in documents]
 
     valid_indices = [index for index, tokens in enumerate(corpus) if tokens]
 
     if not valid_indices:
-        return semantic_results
+        return semantic_results[:top_k]
 
     filtered_corpus = [corpus[index] for index in valid_indices]
-
-    bm25 = BM25Okapi(filtered_corpus)
 
     tokenized_query = tokenize_text(query)
 
     if not tokenized_query:
-        return semantic_results
+        return semantic_results[:top_k]
+
+    # BM25 keyword retrieval.
+    bm25 = BM25Okapi(filtered_corpus)
 
     bm25_scores = bm25.get_scores(tokenized_query)
 
@@ -326,14 +360,15 @@ def hybrid_search(
 
         keyword_results.append(document)
 
+    # Combine both retrieval rankings.
     fused_results = reciprocal_rank_fusion(
-        semantic_results,
-        keyword_results,
-        top_k,
+        semantic_results=semantic_results,
+        keyword_results=keyword_results,
+        limit=top_k,
     )
 
     logger.info(
-        "Hybrid retrieval completed | Semantic: %d | Keyword: %d | Fused: %d",
+        "Hybrid retrieval completed | Semantic: %d | " "Keyword: %d | Fused: %d",
         len(semantic_results),
         len(keyword_results),
         len(fused_results),
@@ -347,7 +382,8 @@ def hybrid_search(
 # ============================================================
 
 
-def convert_chat_history(chat_history):
+def convert_chat_history(chat_history) -> List:
+    """Convert stored conversation messages into LangChain messages."""
 
     converted_history = []
 
@@ -358,16 +394,16 @@ def convert_chat_history(chat_history):
             role = message.get("role")
             content = message.get("content", "")
 
-            if role in ("human", "user"):
+            if not content:
+                continue
 
+            if role in ("human", "user"):
                 converted_history.append(HumanMessage(content=content))
 
             elif role in ("ai", "assistant"):
-
                 converted_history.append(AIMessage(content=content))
 
         else:
-
             converted_history.append(message)
 
     return converted_history
@@ -377,19 +413,19 @@ def convert_chat_history(chat_history):
 # 8. QUERY REWRITING PROMPT
 # ============================================================
 
-contextualize_q_system_prompt = """
-You are responsible for reformulating user questions.
+CONTEXTUALIZE_Q_SYSTEM_PROMPT = """
+You reformulate user questions for document retrieval.
 
-Given the previous conversation and the latest question,
+Given the previous conversation and the latest user question,
 rewrite the latest question into a standalone question.
 
 Instructions:
 
-1. Understand references to previous messages.
-2. Resolve ambiguous references using conversation history.
-3. Preserve the original intent.
+1. Resolve references to earlier messages.
+2. Use conversation history only when necessary.
+3. Preserve the user's original intent.
 4. Do not answer the question.
-5. Do not introduce unsupported information.
+5. Do not introduce unsupported facts.
 6. If the question is already standalone, return it unchanged.
 
 Return only the reformulated question.
@@ -398,7 +434,7 @@ Return only the reformulated question.
 
 contextualize_q_prompt = ChatPromptTemplate.from_messages(
     [
-        ("system", contextualize_q_system_prompt),
+        ("system", CONTEXTUALIZE_Q_SYSTEM_PROMPT),
         MessagesPlaceholder(variable_name="chat_history"),
         ("human", "{input}"),
     ]
@@ -409,22 +445,25 @@ contextualize_q_prompt = ChatPromptTemplate.from_messages(
 # 9. RAG GENERATION PROMPT
 # ============================================================
 
-qa_system_prompt = """
+QA_SYSTEM_PROMPT = """
 You are a document-based AI assistant.
 
 Answer the user's question using the retrieved document context.
 
 RULES:
 
-1. Give accurate and relevant answers.
-2. Use retrieved document context as the primary source.
-3. Never invent facts that are not present in the context.
-4. If the retrieved context does not contain the answer,
-   clearly state that the information was not found
-   in the uploaded documents.
+1. Provide accurate, relevant, and clear answers.
+2. Treat retrieved document context as the primary source.
+3. Do not invent facts or claim that unsupported information
+   came from the uploaded documents.
+4. If the context does not contain the answer, clearly state
+   that the information was not found in the uploaded documents.
 5. Use conversation history to understand follow-up questions.
-6. Provide structured explanations when appropriate.
+6. Structure longer answers using headings or bullet points
+   when appropriate.
 7. Avoid unnecessary repetition.
+8. If the retrieved context contains conflicting information,
+   mention the conflict instead of silently choosing one version.
 
 Retrieved Context:
 
@@ -434,7 +473,7 @@ Retrieved Context:
 
 qa_prompt = ChatPromptTemplate.from_messages(
     [
-        ("system", qa_system_prompt),
+        ("system", QA_SYSTEM_PROMPT),
         MessagesPlaceholder(
             variable_name="chat_history",
             optional=True,
@@ -445,11 +484,12 @@ qa_prompt = ChatPromptTemplate.from_messages(
 
 
 # ============================================================
-# 10. BUILD QUESTION REWRITING CHAIN
+# 10. QUESTION REWRITING CHAIN
 # ============================================================
 
 
 def get_question_rewriter(model: Optional[str] = None):
+    """Build the conversational question rewriting chain."""
 
     llm = get_llm(model)
 
@@ -457,11 +497,12 @@ def get_question_rewriter(model: Optional[str] = None):
 
 
 # ============================================================
-# 11. BUILD ANSWER GENERATION CHAIN
+# 11. ANSWER GENERATION CHAIN
 # ============================================================
 
 
 def get_answer_chain(model: Optional[str] = None):
+    """Build the document-based answer generation chain."""
 
     llm = get_llm(model)
 
@@ -476,15 +517,15 @@ def get_answer_chain(model: Optional[str] = None):
 # ============================================================
 
 
-def extract_sources(documents):
+def extract_sources(documents: List[Document]) -> List[dict]:
+    """Extract unique source metadata from retrieved chunks."""
 
     sources = []
-
     seen_sources = set()
 
     for document in documents:
 
-        metadata = document.metadata
+        metadata = document.metadata or {}
 
         source = metadata.get("source", "Unknown")
         page = metadata.get("page")
@@ -525,7 +566,19 @@ def execute_rag(
     retrieval_strategy: Optional[str] = None,
     top_k: Optional[int] = None,
     metadata_filter: Optional[dict] = None,
-):
+) -> Dict[str, Any]:
+    """
+    Execute the conversational RAG pipeline.
+
+    Pipeline:
+        1. Validate input
+        2. Convert conversation history
+        3. Rewrite follow-up questions
+        4. Retrieve candidate chunks
+        5. Rerank retrieved chunks
+        6. Generate the final answer
+        7. Extract source information
+    """
 
     if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
@@ -545,16 +598,12 @@ def execute_rag(
         raise ValueError("top_k must be positive.")
 
     candidate_count = (
-        max(
-            selected_top_k,
-            RERANKER_TOP_N,
-        )
-        if RERANK_ENABLED
-        else selected_top_k
+        max(selected_top_k, RERANKER_TOP_N) if RERANK_ENABLED else selected_top_k
     )
 
     logger.info(
-        "Executing RAG | Strategy: %s | Top K: %d | Candidates: %d | Reranking: %s",
+        "RAG execution started | Strategy: %s | "
+        "Top K: %d | Candidates: %d | Reranking: %s",
         selected_strategy,
         selected_top_k,
         candidate_count,
@@ -568,10 +617,10 @@ def execute_rag(
     llm = get_llm(model)
 
     # --------------------------------------------------------
-    # STEP 2: Rewrite question using conversation history
+    # STEP 2: Rewrite follow-up questions
     # --------------------------------------------------------
 
-    standalone_question = question
+    standalone_question = question.strip()
 
     if chat_history:
 
@@ -579,20 +628,19 @@ def execute_rag(
 
         question_rewriter = contextualize_q_prompt | llm | StrOutputParser()
 
-        standalone_question = question_rewriter.invoke(
+        rewritten_question = question_rewriter.invoke(
             {
-                "input": question,
+                "input": standalone_question,
                 "chat_history": chat_history,
             }
         ).strip()
 
-        if not standalone_question:
-            standalone_question = question
-
-    logger.info("Original question: %s", question)
+        if rewritten_question:
+            standalone_question = rewritten_question
 
     logger.info(
-        "Standalone question: %s",
+        "Question rewriting completed | Original: %s | " "Rewritten: %s",
+        question,
         standalone_question,
     )
 
@@ -600,7 +648,10 @@ def execute_rag(
     # STEP 3: Retrieve candidate documents
     # --------------------------------------------------------
 
-    logger.info("Starting document retrieval.")
+    logger.info(
+        "Retrieval started | Strategy: %s",
+        selected_strategy,
+    )
 
     if selected_strategy == "hybrid":
 
@@ -621,7 +672,7 @@ def execute_rag(
         retrieved_documents = retriever.invoke(standalone_question)
 
     logger.info(
-        "Retrieved %d candidate chunks.",
+        "Retrieval completed | Candidate chunks: %d",
         len(retrieved_documents),
     )
 
@@ -631,7 +682,7 @@ def execute_rag(
 
     if RERANK_ENABLED and retrieved_documents:
 
-        logger.info("Starting Cross-Encoder reranking.")
+        logger.info("Cross-Encoder reranking started.")
 
         retrieved_documents = rerank_documents(
             query=standalone_question,
@@ -641,26 +692,25 @@ def execute_rag(
         )
 
         logger.info(
-            "Reranking completed | Final chunks: %d",
+            "Reranking completed | Selected chunks: %d",
             len(retrieved_documents),
         )
 
     else:
-
         retrieved_documents = retrieved_documents[:selected_top_k]
 
     # --------------------------------------------------------
     # STEP 5: Generate answer
     # --------------------------------------------------------
 
-    logger.info("Starting answer generation.")
+    logger.info("Answer generation started.")
 
-    question_answer_chain = create_stuff_documents_chain(
+    answer_chain = create_stuff_documents_chain(
         llm,
         qa_prompt,
     )
 
-    answer = question_answer_chain.invoke(
+    answer = answer_chain.invoke(
         {
             "input": question,
             "chat_history": chat_history,
@@ -669,20 +719,26 @@ def execute_rag(
     )
 
     # --------------------------------------------------------
-    # STEP 6: Extract sources
+    # STEP 6: Extract source information
     # --------------------------------------------------------
 
     sources = extract_sources(retrieved_documents)
 
-    logger.info("RAG execution completed successfully.")
-
     # --------------------------------------------------------
-    # STEP 7: Return response
+    # STEP 7: Return structured response
     # --------------------------------------------------------
 
-    return {
+    result = {
         "answer": answer,
         "sources": sources,
         "retrieved_chunks": len(retrieved_documents),
         "standalone_question": standalone_question,
     }
+
+    logger.info(
+        "RAG execution completed | Retrieved chunks: %d | " "Sources: %d",
+        len(retrieved_documents),
+        len(sources),
+    )
+
+    return result

@@ -1,9 +1,9 @@
 import hashlib
 import logging
-import os
 import tempfile
 import uuid
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -30,6 +30,7 @@ from .db_utils import (
     update_document_status,
     delete_document_record,
     get_document_by_hash,
+    get_document_by_id,
 )
 
 from .chroma_utils import (
@@ -53,6 +54,8 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".html"}
 
 MAX_FILE_SIZE = 20 * 1024 * 1024
 
+API_VERSION = "2.2.0"
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -69,15 +72,31 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================
-# 2. FASTAPI APPLICATION
+# 2. APPLICATION LIFECYCLE
+# ============================================================
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Conventional RAG Chatbot API starting.")
+
+    yield
+
+    logger.info("Conventional RAG Chatbot API shutting down.")
+
+
+# ============================================================
+# 3. FASTAPI APPLICATION
 # ============================================================
 
 app = FastAPI(
     title="Conventional RAG Chatbot API",
     description=(
-        "Document-based conversational RAG API " "powered by Gemini and ChromaDB."
+        "Conversational Retrieval-Augmented Generation API "
+        "powered by Gemini, LangChain, and ChromaDB."
     ),
-    version="2.1.0",
+    version=API_VERSION,
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -90,18 +109,14 @@ app.add_middleware(
 
 
 # ============================================================
-# 3. HELPER FUNCTIONS
+# 4. HELPER FUNCTIONS
 # ============================================================
 
 
 def get_safe_filename(filename: str) -> str:
-    """
-    Extract a safe filename without directory components.
-    Handles both Windows and POSIX path separators.
-    """
+    """Remove directory components from an uploaded filename."""
 
     filename = filename.replace("\\", "/")
-
     safe_name = Path(filename).name
 
     if not safe_name or safe_name in {".", ".."}:
@@ -114,11 +129,11 @@ def get_safe_filename(filename: str) -> str:
 
 
 def calculate_file_hash(file_path: Path) -> str:
+    """Calculate the SHA-256 hash of a file."""
 
     hasher = hashlib.sha256()
 
     with file_path.open("rb") as file:
-
         for chunk in iter(
             lambda: file.read(1024 * 1024),
             b"",
@@ -129,6 +144,7 @@ def calculate_file_hash(file_path: Path) -> str:
 
 
 def validate_file(file: UploadFile) -> str:
+    """Validate the uploaded filename and extension."""
 
     if not file.filename:
         raise HTTPException(
@@ -137,7 +153,6 @@ def validate_file(file: UploadFile) -> str:
         )
 
     filename = get_safe_filename(file.filename)
-
     extension = Path(filename).suffix.lower()
 
     if extension not in ALLOWED_EXTENSIONS:
@@ -153,6 +168,7 @@ def validate_file(file: UploadFile) -> str:
 
 
 async def save_uploaded_file(file: UploadFile) -> Path:
+    """Save an uploaded file while enforcing the size limit."""
 
     suffix = Path(file.filename).suffix.lower()
 
@@ -163,15 +179,11 @@ async def save_uploaded_file(file: UploadFile) -> Path:
     )
 
     temp_path = Path(temp_file.name)
-
     total_size = 0
 
     try:
-
         with temp_file:
-
             while True:
-
                 chunk = await file.read(1024 * 1024)
 
                 if not chunk:
@@ -188,17 +200,13 @@ async def save_uploaded_file(file: UploadFile) -> Path:
                 temp_file.write(chunk)
 
     except Exception:
-
         temp_path.unlink(missing_ok=True)
-
         raise
 
     finally:
-
         await file.close()
 
     if total_size == 0:
-
         temp_path.unlink(missing_ok=True)
 
         raise HTTPException(
@@ -209,42 +217,57 @@ async def save_uploaded_file(file: UploadFile) -> Path:
     return temp_path
 
 
+def cleanup_document_chunks(file_id: int) -> None:
+    """Attempt to remove partially indexed chunks."""
+
+    try:
+        delete_doc_from_chroma(file_id)
+
+    except Exception:
+        logger.exception(
+            "Failed to clean up ChromaDB chunks for document ID %s.",
+            file_id,
+        )
+
+
 # ============================================================
-# 4. HEALTH CHECK
+# 5. HEALTH CHECK ENDPOINTS
 # ============================================================
 
 
 @app.get("/")
 def root():
-
     return {
         "message": "Conventional RAG Chatbot API is running.",
         "status": "healthy",
-        "version": "2.1.0",
+        "version": API_VERSION,
     }
 
 
 @app.get("/health")
 def health_check():
-
     return {
         "status": "healthy",
         "service": "conventional-rag-chatbot",
+        "version": API_VERSION,
     }
 
 
 # ============================================================
-# 5. CHAT ENDPOINT
+# 6. CHAT ENDPOINT
 # ============================================================
 
 
-@app.post("/chat", response_model=QueryResponse)
+@app.post(
+    "/chat",
+    response_model=QueryResponse,
+)
 def chat(query_input: QueryInput):
+    """Generate an answer using the conversational RAG pipeline."""
+
+    session_id = query_input.session_id or str(uuid.uuid4())
 
     try:
-
-        session_id = query_input.session_id or str(uuid.uuid4())
-
         if not query_input.session_id:
             create_chat_session(session_id)
 
@@ -259,20 +282,26 @@ def chat(query_input: QueryInput):
             metadata_filter=query_input.metadata_filter,
         )
 
-        answer = result["answer"]
+        answer = result.get("answer")
+
+        if not answer:
+            raise RuntimeError("The RAG pipeline returned an empty answer.")
 
         sources = result.get("sources", [])
-
-        retrieved_chunks = result.get(
-            "retrieved_chunks",
-            0,
-        )
+        retrieved_chunks = result.get("retrieved_chunks", 0)
 
         insert_application_logs(
             session_id=session_id,
             user_query=query_input.question,
             gpt_response=answer,
             model=query_input.model.value,
+        )
+
+        logger.info(
+            "Chat completed | Session: %s | Model: %s | Retrieved chunks: %d",
+            session_id,
+            query_input.model.value,
+            retrieved_chunks,
         )
 
         return QueryResponse(
@@ -286,18 +315,20 @@ def chat(query_input: QueryInput):
     except HTTPException:
         raise
 
-    except Exception as error:
-
-        logger.exception("Chat endpoint failed")
+    except Exception:
+        logger.exception(
+            "Chat request failed | Session: %s",
+            session_id,
+        )
 
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to process query: {str(error)}",
+            detail="Failed to process the chat request. Please try again.",
         )
 
 
 # ============================================================
-# 6. DOCUMENT UPLOAD AND INDEXING
+# 7. DOCUMENT UPLOAD AND INDEXING
 # ============================================================
 
 
@@ -308,42 +339,30 @@ def chat(query_input: QueryInput):
 async def upload_and_index_document(
     file: UploadFile = File(...),
 ):
+    """Upload, validate, and index a document."""
 
     original_filename = validate_file(file)
 
     temp_path: Optional[Path] = None
-
-    file_id = None
+    file_id: Optional[int] = None
 
     try:
-
-        # ----------------------------------------------------
-        # Save uploaded file
-        # ----------------------------------------------------
-
+        # Save uploaded file.
         temp_path = await save_uploaded_file(file)
 
         file_hash = calculate_file_hash(temp_path)
-
         file_size = temp_path.stat().st_size
 
-        # ----------------------------------------------------
-        # Check duplicate document
-        # ----------------------------------------------------
-
+        # Check for duplicate documents.
         existing_document = get_document_by_hash(file_hash)
 
         if existing_document:
-
             raise HTTPException(
                 status_code=409,
                 detail="This document has already been uploaded.",
             )
 
-        # ----------------------------------------------------
-        # Insert document record
-        # ----------------------------------------------------
-
+        # Create database record.
         file_id = insert_document_record(
             filename=original_filename,
             file_hash=file_hash,
@@ -356,58 +375,31 @@ async def upload_and_index_document(
         )
 
         logger.info(
-            "Document upload started | File ID: %s | Filename: %s",
+            "Document processing started | ID: %s | Filename: %s | Size: %d bytes",
             file_id,
             original_filename,
+            file_size,
         )
 
-        # ----------------------------------------------------
-        # Index document using original filename metadata
-        # ----------------------------------------------------
-
-        success = index_document_to_chroma(
+        # Index document in ChromaDB.
+        indexing_success = index_document_to_chroma(
             file_path=str(temp_path),
             file_id=file_id,
             original_filename=original_filename,
         )
 
-        if not success:
+        if not indexing_success:
+            raise RuntimeError("Document indexing failed.")
 
-            update_document_status(
-                file_id,
-                "failed",
-            )
-
-            raise HTTPException(
-                status_code=500,
-                detail="Document indexing failed.",
-            )
-
-        # ----------------------------------------------------
-        # Get actual indexed chunk count
-        # ----------------------------------------------------
-
+        # Verify indexed chunks.
         total_chunks = get_document_chunk_count(file_id)
 
-        if total_chunks == 0:
-
-            delete_doc_from_chroma(file_id)
-
-            update_document_status(
-                file_id,
-                "failed",
-                total_chunks=0,
+        if total_chunks <= 0:
+            raise RuntimeError(
+                "Document indexing completed without storing any chunks."
             )
 
-            raise HTTPException(
-                status_code=500,
-                detail="Document indexing completed without storing any chunks.",
-            )
-
-        # ----------------------------------------------------
-        # Update document status
-        # ----------------------------------------------------
-
+        # Mark indexing as completed.
         update_document_status(
             file_id,
             "completed",
@@ -415,15 +407,10 @@ async def upload_and_index_document(
         )
 
         logger.info(
-            "Document upload completed | " "File ID: %s | Filename: %s | Chunks: %d",
+            "Document indexed successfully | ID: %s | Chunks: %d",
             file_id,
-            original_filename,
             total_chunks,
         )
-
-        # ----------------------------------------------------
-        # Return upload response
-        # ----------------------------------------------------
 
         return DocumentUploadResponse(
             message="Document uploaded and indexed successfully.",
@@ -436,40 +423,38 @@ async def upload_and_index_document(
     except HTTPException:
         raise
 
-    except Exception as error:
-
+    except Exception:
         logger.exception(
             "Document upload failed | Filename: %s",
             original_filename,
         )
 
         if file_id is not None:
+            cleanup_document_chunks(file_id)
 
             try:
-
                 update_document_status(
                     file_id,
                     "failed",
                 )
-
             except Exception:
-
-                logger.exception("Failed to update document status.")
+                logger.exception(
+                    "Could not update failed document status | ID: %s",
+                    file_id,
+                )
 
         raise HTTPException(
             status_code=500,
-            detail=f"Document upload failed: {str(error)}",
+            detail="Document upload or indexing failed. Please try again.",
         )
 
     finally:
-
         if temp_path and temp_path.exists():
-
             temp_path.unlink(missing_ok=True)
 
 
 # ============================================================
-# 7. LIST DOCUMENTS
+# 8. LIST DOCUMENTS
 # ============================================================
 
 
@@ -478,23 +463,22 @@ async def upload_and_index_document(
     response_model=list[DocumentInfo],
 )
 def get_documents():
+    """Return the list of uploaded documents."""
 
     try:
-
         return list_documents()
 
-    except Exception as error:
-
-        logger.exception("Could not retrieve documents.")
+    except Exception:
+        logger.exception("Could not retrieve uploaded documents.")
 
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to retrieve documents: {str(error)}",
+            detail="Failed to retrieve documents.",
         )
 
 
 # ============================================================
-# 8. DELETE DOCUMENT
+# 9. DELETE DOCUMENT
 # ============================================================
 
 
@@ -502,67 +486,58 @@ def get_documents():
 def delete_document(
     request: DeleteFileRequest,
 ):
+    """Delete a document and its indexed chunks."""
+
+    file_id = request.file_id
 
     try:
+        document = get_document_by_id(file_id)
 
-        # ----------------------------------------------------
-        # Delete from ChromaDB
-        # ----------------------------------------------------
-
-        deletion_success = delete_doc_from_chroma(request.file_id)
-
-        if not deletion_success:
-
+        if not document:
             raise HTTPException(
                 status_code=404,
-                detail=("Document chunks were not found " "in the vector database."),
+                detail="Document not found.",
             )
 
-        # ----------------------------------------------------
-        # Delete database record
-        # ----------------------------------------------------
+        # Remove indexed chunks if they exist.
+        chunks_deleted = delete_doc_from_chroma(file_id)
 
-        database_success = delete_document_record(request.file_id)
-
-        if not database_success:
-
+        # A failed or partially processed document may have no chunks.
+        if not chunks_deleted and document.get("total_chunks", 0) > 0:
             raise HTTPException(
                 status_code=500,
-                detail=(
-                    "Document was removed from ChromaDB "
-                    "but database deletion failed."
-                ),
+                detail="Could not delete document chunks from the vector database.",
+            )
+
+        # Remove document record.
+        database_success = delete_document_record(file_id)
+
+        if not database_success:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not delete the document database record.",
             )
 
         logger.info(
-            "Document deleted successfully | File ID: %s",
-            request.file_id,
+            "Document deleted successfully | ID: %s",
+            file_id,
         )
 
         return {
             "message": "Document deleted successfully.",
-            "file_id": request.file_id,
+            "file_id": file_id,
         }
 
     except HTTPException:
         raise
 
-    except Exception as error:
-
-        logger.exception("Document deletion failed.")
+    except Exception:
+        logger.exception(
+            "Document deletion failed | ID: %s",
+            file_id,
+        )
 
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to delete document: {str(error)}",
+            detail="Failed to delete the document.",
         )
-
-
-# ============================================================
-# 9. APPLICATION STARTUP
-# ============================================================
-
-
-@app.on_event("startup")
-def startup_event():
-
-    logger.info("Conventional RAG Chatbot API started.")
