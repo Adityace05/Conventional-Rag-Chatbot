@@ -6,7 +6,9 @@ from api_utils import get_api_response
 def display_chat_history():
     """Render previous messages in the current conversation."""
 
-    for message in st.session_state.messages:
+    messages = st.session_state.get("messages", [])
+
+    for message in messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
@@ -15,6 +17,7 @@ def display_sources(sources):
     """Display source documents returned by the RAG backend."""
 
     if not sources:
+        st.info("No source documents were returned.")
         return
 
     with st.expander(f"Retrieved Sources ({len(sources)})"):
@@ -46,11 +49,14 @@ def display_response_details(response):
         st.markdown("**Model Used**")
         st.code(response.get("model", "Not available"))
 
-        st.markdown("**Session ID**")
-        st.code(response.get("session_id", "Not available"))
+        st.markdown("**Retrieval Strategy**")
+        st.code(response.get("retrieval_strategy", "Not available"))
 
         st.markdown("**Retrieved Chunks**")
         st.write(response.get("retrieved_chunks", 0))
+
+        st.markdown("**Session ID**")
+        st.code(response.get("session_id", "Not available"))
 
 
 def display_chat_interface():
@@ -58,7 +64,7 @@ def display_chat_interface():
 
     display_chat_history()
 
-    prompt = st.chat_input("Ask a question about your documents...")
+    prompt = st.chat_input("Ask a question about your uploaded documents...")
 
     if not prompt:
         return
@@ -68,7 +74,7 @@ def display_chat_interface():
     if not prompt:
         return
 
-    # Display and store the user's message.
+    # Store and display the user's message.
     st.session_state.messages.append(
         {
             "role": "user",
@@ -79,19 +85,35 @@ def display_chat_interface():
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Request an answer from the backend.
+    # Read the selected retrieval configuration.
+    retrieval_strategy = st.session_state.get(
+        "retrieval_strategy",
+        "mmr",
+    )
+
+    top_k = st.session_state.get("top_k", 4)
+
+    # Generate the response.
     with st.chat_message("assistant"):
 
-        with st.spinner("Searching documents and generating an answer..."):
+        with st.spinner(f"Searching documents using {retrieval_strategy} retrieval..."):
 
             response = get_api_response(
                 question=prompt,
-                session_id=st.session_state.session_id,
-                model=st.session_state.model,
+                session_id=st.session_state.get("session_id"),
+                model=st.session_state.get(
+                    "model",
+                    "gemini-2.5-flash",
+                ),
+                retrieval_strategy=retrieval_strategy,
+                top_k=top_k,
             )
 
         if not response:
-            st.error("Unable to generate a response. Please try again.")
+            st.error(
+                "Unable to generate a response. "
+                "Check the backend connection and try again."
+            )
             return
 
         answer = response.get("answer")
@@ -103,19 +125,19 @@ def display_chat_interface():
         # Update the conversation session.
         st.session_state.session_id = response.get(
             "session_id",
-            st.session_state.session_id,
+            st.session_state.get("session_id"),
         )
 
         # Display the generated answer.
         st.markdown(answer)
 
-        # Display retrieved source information.
+        # Display retrieved sources.
         display_sources(response.get("sources", []))
 
         # Display response metadata.
         display_response_details(response)
 
-        # Save the assistant response to chat history.
+        # Save the assistant response.
         st.session_state.messages.append(
             {
                 "role": "assistant",

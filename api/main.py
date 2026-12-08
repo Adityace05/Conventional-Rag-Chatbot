@@ -48,17 +48,24 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 
 UPLOAD_DIR = BASE_DIR / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
 
-ALLOWED_EXTENSIONS = {".pdf", ".docx", ".html"}
+ALLOWED_EXTENSIONS = {
+    ".pdf",
+    ".docx",
+    ".html",
+}
 
 MAX_FILE_SIZE = 20 * 1024 * 1024
 
-API_VERSION = "2.2.0"
+API_VERSION = "2.3.0"
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    format=("%(asctime)s | %(levelname)s | " "%(name)s | %(message)s"),
     handlers=[
         logging.FileHandler(
             BASE_DIR / "app.log",
@@ -167,10 +174,12 @@ def validate_file(file: UploadFile) -> str:
     return filename
 
 
-async def save_uploaded_file(file: UploadFile) -> Path:
+async def save_uploaded_file(
+    file: UploadFile,
+) -> Path:
     """Save an uploaded file while enforcing the size limit."""
 
-    suffix = Path(file.filename).suffix.lower()
+    suffix = Path(file.filename or "").suffix.lower()
 
     temp_file = tempfile.NamedTemporaryFile(
         delete=False,
@@ -183,6 +192,7 @@ async def save_uploaded_file(file: UploadFile) -> Path:
 
     try:
         with temp_file:
+
             while True:
                 chunk = await file.read(1024 * 1024)
 
@@ -194,7 +204,7 @@ async def save_uploaded_file(file: UploadFile) -> Path:
                 if total_size > MAX_FILE_SIZE:
                     raise HTTPException(
                         status_code=413,
-                        detail="File size exceeds the 20 MB limit.",
+                        detail=("File size exceeds the 20 MB limit."),
                     )
 
                 temp_file.write(chunk)
@@ -217,7 +227,9 @@ async def save_uploaded_file(file: UploadFile) -> Path:
     return temp_path
 
 
-def cleanup_document_chunks(file_id: int) -> None:
+def cleanup_document_chunks(
+    file_id: int,
+) -> None:
     """Attempt to remove partially indexed chunks."""
 
     try:
@@ -225,7 +237,7 @@ def cleanup_document_chunks(file_id: int) -> None:
 
     except Exception:
         logger.exception(
-            "Failed to clean up ChromaDB chunks for document ID %s.",
+            "Failed to clean up ChromaDB chunks " "for document ID %s.",
             file_id,
         )
 
@@ -262,7 +274,9 @@ def health_check():
     "/chat",
     response_model=QueryResponse,
 )
-def chat(query_input: QueryInput):
+def chat(
+    query_input: QueryInput,
+):
     """Generate an answer using the conversational RAG pipeline."""
 
     session_id = query_input.session_id or str(uuid.uuid4())
@@ -288,7 +302,10 @@ def chat(query_input: QueryInput):
             raise RuntimeError("The RAG pipeline returned an empty answer.")
 
         sources = result.get("sources", [])
-        retrieved_chunks = result.get("retrieved_chunks", 0)
+        retrieved_chunks = result.get(
+            "retrieved_chunks",
+            0,
+        )
 
         insert_application_logs(
             session_id=session_id,
@@ -298,7 +315,7 @@ def chat(query_input: QueryInput):
         )
 
         logger.info(
-            "Chat completed | Session: %s | Model: %s | Retrieved chunks: %d",
+            "Chat completed | Session: %s | " "Model: %s | Retrieved chunks: %d",
             session_id,
             query_input.model.value,
             retrieved_chunks,
@@ -323,7 +340,7 @@ def chat(query_input: QueryInput):
 
         raise HTTPException(
             status_code=500,
-            detail="Failed to process the chat request. Please try again.",
+            detail=("Failed to process the chat request. " "Please try again."),
         )
 
 
@@ -359,7 +376,7 @@ async def upload_and_index_document(
         if existing_document:
             raise HTTPException(
                 status_code=409,
-                detail="This document has already been uploaded.",
+                detail=("This document has already been uploaded."),
             )
 
         # Create database record.
@@ -375,7 +392,7 @@ async def upload_and_index_document(
         )
 
         logger.info(
-            "Document processing started | ID: %s | Filename: %s | Size: %d bytes",
+            "Document processing started | " "ID: %s | Filename: %s | Size: %d bytes",
             file_id,
             original_filename,
             file_size,
@@ -396,7 +413,7 @@ async def upload_and_index_document(
 
         if total_chunks <= 0:
             raise RuntimeError(
-                "Document indexing completed without storing any chunks."
+                "Document indexing completed without " "storing any chunks."
             )
 
         # Mark indexing as completed.
@@ -407,13 +424,13 @@ async def upload_and_index_document(
         )
 
         logger.info(
-            "Document indexed successfully | ID: %s | Chunks: %d",
+            "Document indexed successfully | " "ID: %s | Chunks: %d",
             file_id,
             total_chunks,
         )
 
         return DocumentUploadResponse(
-            message="Document uploaded and indexed successfully.",
+            message=("Document uploaded and indexed successfully."),
             file_id=file_id,
             filename=original_filename,
             status="completed",
@@ -430,6 +447,7 @@ async def upload_and_index_document(
         )
 
         if file_id is not None:
+
             cleanup_document_chunks(file_id)
 
             try:
@@ -437,15 +455,16 @@ async def upload_and_index_document(
                     file_id,
                     "failed",
                 )
+
             except Exception:
                 logger.exception(
-                    "Could not update failed document status | ID: %s",
+                    "Could not update failed document status " "| ID: %s",
                     file_id,
                 )
 
         raise HTTPException(
             status_code=500,
-            detail="Document upload or indexing failed. Please try again.",
+            detail=("Document upload or indexing failed. " "Please try again."),
         )
 
     finally:
@@ -499,23 +518,26 @@ def delete_document(
                 detail="Document not found.",
             )
 
-        # Remove indexed chunks if they exist.
+        # Remove indexed chunks.
         chunks_deleted = delete_doc_from_chroma(file_id)
 
-        # A failed or partially processed document may have no chunks.
+        # A failed or partially processed document may
+        # have no chunks.
         if not chunks_deleted and document.get("total_chunks", 0) > 0:
             raise HTTPException(
                 status_code=500,
-                detail="Could not delete document chunks from the vector database.",
+                detail=(
+                    "Could not delete document chunks " "from the vector database."
+                ),
             )
 
-        # Remove document record.
+        # Remove document database record.
         database_success = delete_document_record(file_id)
 
         if not database_success:
             raise HTTPException(
                 status_code=500,
-                detail="Could not delete the document database record.",
+                detail=("Could not delete the document " "database record."),
             )
 
         logger.info(

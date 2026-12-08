@@ -5,7 +5,7 @@ import traceback
 
 from pathlib import Path
 from collections import defaultdict
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, List, Optional, Set, Any, Tuple
 
 # ============================================================
 # 1. PROJECT CONFIGURATION
@@ -20,7 +20,6 @@ from api.chroma_utils import vectorstore
 from api.reranker import rerank_documents
 
 from langchain_core.documents import Document
-
 from rank_bm25 import BM25Okapi
 
 DATASET_PATH = PROJECT_ROOT / "evaluation" / "dataset.json"
@@ -66,6 +65,24 @@ def load_dataset() -> Dict[str, Any]:
     if not isinstance(questions, list) or not questions:
         raise ValueError("Dataset must contain a non-empty questions list.")
 
+    # Chunk indexes are only unique within a document.
+    # Therefore, a file_id is required for reliable evaluation.
+    file_id = dataset.get("file_id")
+
+    if file_id is None:
+        raise ValueError(
+            "Dataset must contain a file_id because chunk indexes "
+            "are not globally unique across documents."
+        )
+
+    try:
+        dataset["file_id"] = int(file_id)
+    except (TypeError, ValueError):
+        raise ValueError("Dataset file_id must be an integer.")
+
+    if dataset["file_id"] <= 0:
+        raise ValueError("Dataset file_id must be positive.")
+
     question_ids = set()
 
     for index, question in enumerate(questions):
@@ -91,18 +108,32 @@ def load_dataset() -> Dict[str, Any]:
         if not isinstance(relevant_ids, list) or not relevant_ids:
             raise ValueError(f"Missing relevant_chunk_ids for ID: {question_id}")
 
-        try:
-            normalized_ids = [int(chunk_id) for chunk_id in relevant_ids]
+        normalized_ids = []
 
-        except (TypeError, ValueError):
-            raise ValueError(f"Invalid relevant chunk ID for question: {question_id}")
+        for chunk_id in relevant_ids:
 
-        if any(chunk_id < 0 for chunk_id in normalized_ids):
-            raise ValueError(f"Chunk IDs cannot be negative: {question_id}")
+            # Avoid silently accepting booleans as integer IDs.
+            if isinstance(chunk_id, bool):
+                raise ValueError(f"Invalid chunk ID for question: {question_id}")
+
+            try:
+                normalized_id = int(chunk_id)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"Invalid relevant chunk ID for question: {question_id}"
+                )
+
+            if normalized_id < 0:
+                raise ValueError(f"Chunk IDs cannot be negative: {question_id}")
+
+            normalized_ids.append(normalized_id)
 
         question["relevant_chunk_ids"] = list(dict.fromkeys(normalized_ids))
 
-    dataset.setdefault("dataset_name", "RAG Retrieval Evaluation")
+    dataset.setdefault(
+        "dataset_name",
+        "RAG Retrieval Evaluation",
+    )
 
     return dataset
 
@@ -112,10 +143,14 @@ def load_dataset() -> Dict[str, Any]:
 # ============================================================
 
 
-def get_chunk_id(document: Document) -> Optional[int]:
+def get_chunk_id(
+    document: Document,
+) -> Optional[int]:
     """Extract the chunk index from document metadata."""
 
-    chunk_id = document.metadata.get("chunk_index")
+    metadata = document.metadata or {}
+
+    chunk_id = metadata.get("chunk_index")
 
     if chunk_id is None:
         return None
@@ -124,6 +159,7 @@ def get_chunk_id(document: Document) -> Optional[int]:
         return int(chunk_id)
 
     except (TypeError, ValueError):
+
         logger.warning(
             "Invalid chunk_index metadata: %s",
             chunk_id,
@@ -135,19 +171,22 @@ def get_chunk_id(document: Document) -> Optional[int]:
 def get_relevant_ids(
     question_data: Dict[str, Any],
 ) -> Set[int]:
+    """Return the relevant chunk IDs for one evaluation question."""
 
     return set(question_data["relevant_chunk_ids"])
 
 
-def get_document_key(document: Document) -> tuple:
+def get_document_key(
+    document: Document,
+) -> Tuple:
     """
-    Generate a unique key for a document chunk.
+    Generate a unique identifier for a document chunk.
 
-    Including file_id prevents chunks from different documents
-    with identical chunk indexes from being treated as identical.
+    file_id is included to avoid collisions between documents
+    that contain the same chunk_index.
     """
 
-    metadata = document.metadata
+    metadata = document.metadata or {}
 
     return (
         metadata.get("file_id"),
@@ -155,6 +194,60 @@ def get_document_key(document: Document) -> tuple:
         metadata.get("source"),
         metadata.get("page"),
     )
+
+
+def get_ranked_chunk_ids(
+    documents: List[Document],
+    expected_file_id: int,
+) -> List[int]:
+    """
+    Extract ranked chunk IDs from retrieved documents.
+
+    Documents from unexpected file IDs are excluded.
+    Duplicate chunk IDs are removed while preserving ranking.
+    """
+
+    ranked_ids = []
+    seen_ids = set()
+
+    for document in documents:
+
+        metadata = document.metadata or {}
+
+        actual_file_id = metadata.get("file_id")
+
+        if actual_file_id is None:
+            logger.warning("Skipping retrieved chunk without file_id metadata.")
+            continue
+
+        try:
+            actual_file_id = int(actual_file_id)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Skipping chunk with invalid file_id: %s",
+                actual_file_id,
+            )
+            continue
+
+        if actual_file_id != expected_file_id:
+            logger.warning(
+                "Skipping chunk from unexpected file_id: %s",
+                actual_file_id,
+            )
+            continue
+
+        chunk_id = get_chunk_id(document)
+
+        if chunk_id is None:
+            continue
+
+        if chunk_id in seen_ids:
+            continue
+
+        seen_ids.add(chunk_id)
+        ranked_ids.append(chunk_id)
+
+    return ranked_ids
 
 
 # ============================================================
@@ -168,6 +261,7 @@ def semantic_search(
     top_n: int = RETRIEVAL_CANDIDATES,
     metadata_filter: Optional[dict] = None,
 ) -> List[Document]:
+    """Retrieve documents using vector similarity."""
 
     if top_n <= 0:
         raise ValueError("top_n must be greater than zero.")
@@ -190,12 +284,24 @@ def semantic_search(
 # ============================================================
 
 
+def tokenize_text(text: str) -> List[str]:
+    """Tokenize text for BM25 keyword retrieval."""
+
+    import re
+
+    return re.findall(
+        r"\b[a-zA-Z0-9_]+\b",
+        text.lower(),
+    )
+
+
 def keyword_search(
     db,
     question: str,
     top_n: int = RETRIEVAL_CANDIDATES,
     metadata_filter: Optional[dict] = None,
 ) -> List[Document]:
+    """Retrieve documents using BM25 keyword matching."""
 
     if top_n <= 0:
         raise ValueError("top_n must be greater than zero.")
@@ -218,18 +324,21 @@ def keyword_search(
     if not documents:
         return []
 
-    tokenized_corpus = [document.lower().split() for document in documents]
-
-    # BM25 requires a non-empty corpus.
-    if not any(tokenized_corpus):
-        return []
-
-    bm25 = BM25Okapi(tokenized_corpus)
-
-    query_tokens = question.lower().split()
+    query_tokens = tokenize_text(question)
 
     if not query_tokens:
         return []
+
+    tokenized_corpus = [tokenize_text(document or "") for document in documents]
+
+    valid_indices = [index for index, tokens in enumerate(tokenized_corpus) if tokens]
+
+    if not valid_indices:
+        return []
+
+    filtered_corpus = [tokenized_corpus[index] for index in valid_indices]
+
+    bm25 = BM25Okapi(filtered_corpus)
 
     scores = bm25.get_scores(query_tokens)
 
@@ -237,19 +346,27 @@ def keyword_search(
         range(len(scores)),
         key=lambda index: scores[index],
         reverse=True,
-    )[:top_n]
+    )
 
     results = []
 
-    for index in ranked_indices:
+    for ranked_index in ranked_indices:
 
-        if scores[index] <= 0:
+        if len(results) >= top_n:
+            break
+
+        # Ignore zero or negative relevance scores.
+        if scores[ranked_index] <= 0:
             continue
+
+        original_index = valid_indices[ranked_index]
+
+        metadata = metadatas[original_index] if original_index < len(metadatas) else {}
 
         results.append(
             Document(
-                page_content=documents[index],
-                metadata=metadatas[index] or {},
+                page_content=documents[original_index],
+                metadata=metadata or {},
             )
         )
 
@@ -267,19 +384,26 @@ def hybrid_search(
     top_n: int = RETRIEVAL_CANDIDATES,
     metadata_filter: Optional[dict] = None,
 ) -> List[Document]:
+    """
+    Combine semantic and BM25 retrieval using
+    weighted Reciprocal Rank Fusion.
+    """
+
+    if top_n <= 0:
+        raise ValueError("top_n must be greater than zero.")
 
     semantic_results = semantic_search(
-        db,
-        question,
-        top_n,
-        metadata_filter,
+        db=db,
+        question=question,
+        top_n=top_n,
+        metadata_filter=metadata_filter,
     )
 
     keyword_results = keyword_search(
-        db,
-        question,
-        top_n,
-        metadata_filter,
+        db=db,
+        question=question,
+        top_n=top_n,
+        metadata_filter=metadata_filter,
     )
 
     semantic_rank = {}
@@ -323,7 +447,7 @@ def hybrid_search(
         fused_scores[key] = score
 
     ranked_keys = sorted(
-        fused_scores,
+        all_keys,
         key=lambda key: fused_scores[key],
         reverse=True,
     )
@@ -343,40 +467,41 @@ def retrieve_documents(
     top_n: int = RETRIEVAL_CANDIDATES,
     metadata_filter: Optional[dict] = None,
 ) -> List[Document]:
+    """Execute the selected retrieval strategy."""
 
     if strategy == "similarity":
 
         return semantic_search(
-            db,
-            question,
-            top_n,
-            metadata_filter,
+            db=db,
+            question=question,
+            top_n=top_n,
+            metadata_filter=metadata_filter,
         )
 
     if strategy == "hybrid":
 
         return hybrid_search(
-            db,
-            question,
-            top_n,
-            metadata_filter,
+            db=db,
+            question=question,
+            top_n=top_n,
+            metadata_filter=metadata_filter,
         )
 
     if strategy == "hybrid_rerank":
 
         candidates = hybrid_search(
-            db,
-            question,
-            top_n,
-            metadata_filter,
+            db=db,
+            question=question,
+            top_n=top_n,
+            metadata_filter=metadata_filter,
         )
 
         if not candidates:
             return []
 
         return rerank_documents(
-            question,
-            candidates,
+            query=question,
+            documents=candidates,
             top_n=top_n,
             top_k=top_n,
         )
@@ -394,9 +519,15 @@ def calculate_metrics(
     relevant_ids: Set[int],
     k: int,
 ) -> Dict[str, float]:
+    """
+    Calculate Precision@K, Recall@K, MRR@K and Hit Rate@K.
+    """
 
     if k <= 0:
         raise ValueError("k must be greater than zero.")
+
+    if not relevant_ids:
+        raise ValueError("Relevant chunk IDs cannot be empty.")
 
     retrieved_at_k = retrieved_ids[:k]
 
@@ -408,9 +539,9 @@ def calculate_metrics(
     precision = len(relevant_retrieved) / k
 
     # Recall@K
-    recall = len(set(relevant_retrieved)) / len(relevant_ids) if relevant_ids else 0.0
+    recall = len(set(relevant_retrieved)) / len(relevant_ids)
 
-    # Reciprocal Rank
+    # Mean Reciprocal Rank
     reciprocal_rank = 0.0
 
     for rank, chunk_id in enumerate(
@@ -419,7 +550,7 @@ def calculate_metrics(
     ):
 
         if chunk_id in relevant_ids:
-            reciprocal_rank = 1 / rank
+            reciprocal_rank = 1.0 / rank
             break
 
     # Hit Rate@K
@@ -442,13 +573,17 @@ def evaluate_strategy(
     db,
     questions: List[Dict[str, Any]],
     strategy: str,
-    metadata_filter: Optional[dict] = None,
+    file_id: int,
 ) -> Dict[str, Any]:
+    """Evaluate one retrieval strategy across all questions."""
 
     metric_results = defaultdict(list)
     question_results = []
 
+    metadata_filter = {"file_id": file_id}
+
     print(f"\nEvaluating strategy: {strategy}")
+
     print("-" * 65)
 
     for question_data in questions:
@@ -466,26 +601,19 @@ def evaluate_strategy(
             metadata_filter=metadata_filter,
         )
 
-        retrieved_ids = []
-
-        for document in retrieved_documents:
-
-            chunk_id = get_chunk_id(document)
-
-            if chunk_id is not None:
-                retrieved_ids.append(chunk_id)
-
-        # Remove duplicates without changing ranking order.
-        retrieved_ids = list(dict.fromkeys(retrieved_ids))
+        retrieved_ids = get_ranked_chunk_ids(
+            documents=retrieved_documents,
+            expected_file_id=file_id,
+        )
 
         individual_metrics = {}
 
         for k in K_VALUES:
 
             metrics = calculate_metrics(
-                retrieved_ids,
-                relevant_ids,
-                k,
+                retrieved_ids=retrieved_ids,
+                relevant_ids=relevant_ids,
+                k=k,
             )
 
             individual_metrics[f"@{k}"] = metrics
@@ -500,6 +628,7 @@ def evaluate_strategy(
                 "question": question,
                 "relevant_chunk_ids": sorted(relevant_ids),
                 "retrieved_chunk_ids": retrieved_ids,
+                "retrieved_count": len(retrieved_ids),
                 "metrics": individual_metrics,
             }
         )
@@ -529,6 +658,7 @@ def evaluate_strategy(
 def print_comparison(
     all_results: Dict[str, Any],
 ):
+    """Print a comparison table for all retrieval strategies."""
 
     metric_names = [
         "precision@1",
@@ -581,7 +711,7 @@ def print_comparison(
 def save_results(
     output: Dict[str, Any],
 ):
-    """Save results safely using a temporary file."""
+    """Save evaluation results safely using a temporary file."""
 
     RESULTS_PATH.parent.mkdir(
         parents=True,
@@ -622,23 +752,13 @@ def main():
     dataset = load_dataset()
 
     questions = dataset["questions"]
+    file_id = dataset["file_id"]
 
     print(f"\nDataset: {dataset['dataset_name']}")
 
     print(f"Total questions: {len(questions)}")
 
-    file_id = dataset.get("file_id")
-
-    metadata_filter = {"file_id": file_id} if file_id is not None else None
-
-    if metadata_filter is None:
-        print(
-            "\nWARNING: No file_id specified in dataset. "
-            "Chunk indexes may overlap across documents."
-        )
-
-    else:
-        print(f"Evaluating document File ID: {file_id}")
+    print(f"Evaluating document File ID: {file_id}")
 
     all_results = {}
 
@@ -650,10 +770,15 @@ def main():
                 db=vectorstore,
                 questions=questions,
                 strategy=strategy,
-                metadata_filter=metadata_filter,
+                file_id=file_id,
             )
 
         except Exception as error:
+
+            logger.exception(
+                "Evaluation failed for strategy: %s",
+                strategy,
+            )
 
             print(f"\nERROR evaluating {strategy}: {error}")
 

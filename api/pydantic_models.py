@@ -2,7 +2,12 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
 # ============================================================
 # 1. MODEL CONFIGURATION
@@ -31,6 +36,7 @@ RetrievalStrategy = Literal[
 
 
 class QueryInput(BaseModel):
+
     question: str = Field(
         ...,
         min_length=1,
@@ -42,8 +48,9 @@ class QueryInput(BaseModel):
     session_id: Optional[str] = Field(
         default=None,
         max_length=128,
-        description="Existing conversation session ID. "
-        "Leave empty to create a new session.",
+        description=(
+            "Existing conversation session ID. " "Leave empty to create a new session."
+        ),
     )
 
     model: ModelName = Field(
@@ -53,25 +60,33 @@ class QueryInput(BaseModel):
 
     retrieval_strategy: RetrievalStrategy = Field(
         default="mmr",
-        description="Strategy used to retrieve relevant document chunks.",
+        description="Strategy used to retrieve relevant chunks.",
     )
 
     top_k: int = Field(
         default=4,
         ge=1,
         le=20,
-        description="Number of document chunks returned by retrieval.",
+        description="Number of document chunks returned.",
     )
 
     metadata_filter: Optional[dict[str, Any]] = Field(
         default=None,
-        description="Optional metadata filter passed to ChromaDB.",
+        description="Optional ChromaDB metadata filter.",
     )
 
     model_config = ConfigDict(
         str_strip_whitespace=True,
         extra="forbid",
     )
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, value):
+        if value is not None and not value.strip():
+            return None
+
+        return value
 
 
 # ============================================================
@@ -80,6 +95,7 @@ class QueryInput(BaseModel):
 
 
 class SourceInfo(BaseModel):
+
     filename: str = Field(
         ...,
         description="Name of the source document.",
@@ -88,7 +104,7 @@ class SourceInfo(BaseModel):
     page: Optional[int] = Field(
         default=None,
         ge=1,
-        description="Page number of the source, when available.",
+        description="One-based source page number.",
     )
 
     chunk_index: Optional[int] = Field(
@@ -102,6 +118,10 @@ class SourceInfo(BaseModel):
         description="Text content of the retrieved chunk.",
     )
 
+    model_config = ConfigDict(
+        extra="ignore",
+    )
+
 
 # ============================================================
 # 5. CHAT RESPONSE MODEL
@@ -109,9 +129,10 @@ class SourceInfo(BaseModel):
 
 
 class QueryResponse(BaseModel):
+
     answer: str = Field(
         ...,
-        description="Generated answer to the user's question.",
+        description="Generated answer.",
     )
 
     session_id: str = Field(
@@ -132,7 +153,11 @@ class QueryResponse(BaseModel):
     retrieved_chunks: int = Field(
         default=0,
         ge=0,
-        description="Total number of chunks retrieved.",
+        description="Number of chunks retrieved.",
+    )
+
+    model_config = ConfigDict(
+        extra="ignore",
     )
 
 
@@ -142,6 +167,7 @@ class QueryResponse(BaseModel):
 
 
 class DocumentInfo(BaseModel):
+
     id: int = Field(
         ...,
         gt=0,
@@ -166,13 +192,17 @@ class DocumentInfo(BaseModel):
     total_chunks: Optional[int] = Field(
         default=None,
         ge=0,
-        description="Number of chunks indexed.",
+        description="Number of indexed chunks.",
     )
 
     file_size: Optional[int] = Field(
         default=None,
         ge=0,
         description="Document size in bytes.",
+    )
+
+    model_config = ConfigDict(
+        extra="ignore",
     )
 
 
@@ -182,6 +212,7 @@ class DocumentInfo(BaseModel):
 
 
 class DeleteFileRequest(BaseModel):
+
     file_id: int = Field(
         ...,
         gt=0,
@@ -200,6 +231,7 @@ class DeleteFileRequest(BaseModel):
 
 
 class DocumentUploadResponse(BaseModel):
+
     message: str = Field(
         ...,
         description="Upload operation result message.",
@@ -234,6 +266,7 @@ class DocumentUploadResponse(BaseModel):
 
 
 class ErrorResponse(BaseModel):
+
     detail: str = Field(
         ...,
         description="Description of the error.",

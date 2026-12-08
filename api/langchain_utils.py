@@ -1,7 +1,11 @@
+import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional
+import threading
+import time
+
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from rank_bm25 import BM25Okapi
@@ -38,7 +42,7 @@ LLM_MODEL = os.getenv(
 RETRIEVAL_STRATEGY = os.getenv(
     "RETRIEVAL_STRATEGY",
     "mmr",
-)
+).lower()
 
 TOP_K = int(os.getenv("TOP_K", "8"))
 FETCH_K = int(os.getenv("FETCH_K", "20"))
@@ -159,7 +163,7 @@ def get_retriever(
 ):
     """Create a ChromaDB retriever for the selected strategy."""
 
-    strategy = strategy or RETRIEVAL_STRATEGY
+    strategy = (strategy or RETRIEVAL_STRATEGY).lower()
     k = top_k if top_k is not None else TOP_K
 
     if strategy not in SUPPORTED_RETRIEVAL_STRATEGIES:
@@ -209,8 +213,33 @@ def get_retriever(
 
 
 # ============================================================
-# 6. HYBRID RETRIEVAL
+# 6. HYBRID RETRIEVAL - BM25 CACHE
 # ============================================================
+
+BM25_CACHE_TTL = int(os.getenv("BM25_CACHE_TTL", "60"))
+
+BM25_CACHE_MAX_SIZE = int(os.getenv("BM25_CACHE_MAX_SIZE", "32"))
+
+if BM25_CACHE_TTL <= 0:
+    raise ValueError("BM25_CACHE_TTL must be positive.")
+
+if BM25_CACHE_MAX_SIZE <= 0:
+    raise ValueError("BM25_CACHE_MAX_SIZE must be positive.")
+
+
+# Cache structure:
+# {
+#     filter_key: {
+#         "bm25": BM25Okapi,
+#         "documents": List[Document],
+#         "created_at": float,
+#         "collection_count": int
+#     }
+# }
+
+_BM25_CACHE: Dict[str, Dict[str, Any]] = {}
+
+_BM25_CACHE_LOCK = threading.RLock()
 
 
 def tokenize_text(text: str) -> List[str]:
@@ -222,10 +251,12 @@ def tokenize_text(text: str) -> List[str]:
     )
 
 
-def get_document_identifier(document: Document):
+def get_document_identifier(
+    document: Document,
+) -> Tuple:
     """Create a stable identifier for a retrieved document chunk."""
 
-    metadata = document.metadata
+    metadata = document.metadata or {}
 
     return (
         metadata.get("file_id"),
@@ -234,6 +265,194 @@ def get_document_identifier(document: Document):
         metadata.get("page"),
         document.page_content,
     )
+
+
+def get_collection_count() -> Optional[int]:
+    """
+    Return the current ChromaDB collection size.
+
+    Returns None if the collection count cannot be retrieved.
+    """
+
+    try:
+        return vectorstore._collection.count()
+    except Exception:
+        logger.debug(
+            "Unable to retrieve ChromaDB collection count.",
+            exc_info=True,
+        )
+        return None
+
+
+def get_filter_cache_key(
+    metadata_filter: Optional[dict],
+) -> str:
+    """Generate a deterministic cache key for metadata filters."""
+
+    return json.dumps(
+        metadata_filter or {},
+        sort_keys=True,
+        default=str,
+    )
+
+
+def clear_bm25_cache():
+    """Clear all cached BM25 indexes."""
+
+    with _BM25_CACHE_LOCK:
+        _BM25_CACHE.clear()
+
+    logger.info("BM25 cache cleared.")
+
+
+def build_bm25_index(
+    metadata_filter: Optional[dict] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Build a BM25 index from ChromaDB documents.
+
+    This operation is performed only when the cache expires
+    or the collection size changes.
+    """
+
+    collection_kwargs = {
+        "include": ["documents", "metadatas"],
+    }
+
+    if metadata_filter:
+        collection_kwargs["where"] = metadata_filter
+
+    collection_data = vectorstore.get(**collection_kwargs)
+
+    raw_documents = collection_data.get("documents") or []
+    raw_metadatas = collection_data.get("metadatas") or []
+
+    if not raw_documents:
+        logger.info("No documents available for BM25 indexing.")
+        return None
+
+    documents = []
+    tokenized_corpus = []
+
+    for index, content in enumerate(raw_documents):
+
+        if not content or not content.strip():
+            continue
+
+        metadata = raw_metadatas[index] if index < len(raw_metadatas) else {}
+
+        document = Document(
+            page_content=content,
+            metadata=metadata or {},
+        )
+
+        tokens = tokenize_text(content)
+
+        if not tokens:
+            continue
+
+        documents.append(document)
+        tokenized_corpus.append(tokens)
+
+    if not tokenized_corpus:
+        logger.info("BM25 indexing skipped because no valid tokens were found.")
+        return None
+
+    bm25 = BM25Okapi(tokenized_corpus)
+
+    logger.info(
+        "BM25 index built | Indexed chunks: %d",
+        len(documents),
+    )
+
+    return {
+        "bm25": bm25,
+        "documents": documents,
+        "created_at": time.monotonic(),
+        "collection_count": get_collection_count(),
+    }
+
+
+def get_bm25_index(
+    metadata_filter: Optional[dict] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Retrieve a cached BM25 index.
+
+    The index is reused between queries instead of rebuilding
+    the complete keyword-search corpus on every request.
+
+    Cache refresh conditions:
+    - Cache entry does not exist.
+    - Cache TTL has expired.
+    - ChromaDB collection size has changed.
+    """
+
+    cache_key = get_filter_cache_key(metadata_filter)
+
+    current_time = time.monotonic()
+    current_collection_count = get_collection_count()
+
+    with _BM25_CACHE_LOCK:
+
+        cached_entry = _BM25_CACHE.get(cache_key)
+
+        if cached_entry:
+
+            cache_age = current_time - cached_entry["created_at"]
+
+            cached_collection_count = cached_entry["collection_count"]
+
+            collection_changed = (
+                current_collection_count is not None
+                and cached_collection_count is not None
+                and current_collection_count != cached_collection_count
+            )
+
+            cache_expired = cache_age >= BM25_CACHE_TTL
+
+            if not collection_changed and not cache_expired:
+
+                logger.debug(
+                    "Using cached BM25 index | Age: %.2fs",
+                    cache_age,
+                )
+
+                return cached_entry
+
+            logger.info(
+                "Refreshing BM25 index | Collection changed: %s | " "Cache expired: %s",
+                collection_changed,
+                cache_expired,
+            )
+
+            _BM25_CACHE.pop(cache_key, None)
+
+        # Build the index while holding the lock so concurrent
+        # requests do not build duplicate indexes simultaneously.
+        new_entry = build_bm25_index(metadata_filter)
+
+        if new_entry is None:
+            return None
+
+        # Prevent unbounded cache growth.
+        if len(_BM25_CACHE) >= BM25_CACHE_MAX_SIZE:
+
+            oldest_key = min(
+                _BM25_CACHE,
+                key=lambda key: _BM25_CACHE[key]["created_at"],
+            )
+
+            _BM25_CACHE.pop(oldest_key, None)
+
+        _BM25_CACHE[cache_key] = new_entry
+
+        return new_entry
+
+
+# ============================================================
+# 7. RECIPROCAL RANK FUSION
+# ============================================================
 
 
 def reciprocal_rank_fusion(
@@ -256,7 +475,13 @@ def reciprocal_rank_fusion(
 
     for result_list, weight in result_lists:
 
-        for rank, document in enumerate(result_list, start=1):
+        if weight == 0:
+            continue
+
+        for rank, document in enumerate(
+            result_list,
+            start=1,
+        ):
 
             identifier = get_document_identifier(document)
 
@@ -273,19 +498,24 @@ def reciprocal_rank_fusion(
     return [documents[identifier] for identifier in ranked_identifiers[:limit]]
 
 
+# ============================================================
+# 8. HYBRID SEARCH
+# ============================================================
+
+
 def hybrid_search(
     query: str,
     top_k: int,
     metadata_filter: Optional[dict] = None,
 ) -> List[Document]:
     """
-    Perform semantic and BM25 retrieval, then combine
-    both rankings using Reciprocal Rank Fusion.
+    Perform semantic and BM25 retrieval.
 
-    Note: BM25 currently builds its corpus from the stored
-    ChromaDB collection. This is suitable for smaller
-    collections but may require a dedicated sparse index
-    as the document collection grows.
+    The two rankings are combined using weighted
+    Reciprocal Rank Fusion.
+
+    BM25 indexes are cached to avoid loading and tokenizing
+    the complete ChromaDB collection on every query.
     """
 
     if not query or not query.strip():
@@ -294,50 +524,45 @@ def hybrid_search(
     if top_k <= 0:
         raise ValueError("top_k must be positive.")
 
-    logger.info("Starting hybrid retrieval.")
-
     clean_filter = normalize_metadata_filter(metadata_filter)
 
-    # Semantic retrieval.
+    tokenized_query = tokenize_text(query)
+
+    logger.info(
+        "Starting hybrid retrieval | Top K: %d",
+        top_k,
+    )
+
+    # --------------------------------------------------------
+    # STEP 1: Semantic retrieval
+    # --------------------------------------------------------
+
     semantic_results = vectorstore.similarity_search(
         query,
         k=top_k,
         filter=clean_filter,
     )
 
-    # Retrieve stored document text and metadata for BM25.
-    collection_kwargs = {
-        "include": ["documents", "metadatas"],
-    }
-
-    if clean_filter:
-        collection_kwargs["where"] = clean_filter
-
-    collection_data = vectorstore.get(**collection_kwargs)
-
-    documents = collection_data.get("documents") or []
-    metadatas = collection_data.get("metadatas") or []
-
-    if not documents:
-        logger.info("No documents available for BM25 retrieval.")
-        return semantic_results[:top_k]
-
-    corpus = [tokenize_text(document or "") for document in documents]
-
-    valid_indices = [index for index, tokens in enumerate(corpus) if tokens]
-
-    if not valid_indices:
-        return semantic_results[:top_k]
-
-    filtered_corpus = [corpus[index] for index in valid_indices]
-
-    tokenized_query = tokenize_text(query)
+    # --------------------------------------------------------
+    # STEP 2: BM25 keyword retrieval
+    # --------------------------------------------------------
 
     if not tokenized_query:
+
+        logger.info("No valid query tokens found. Returning semantic results.")
+
         return semantic_results[:top_k]
 
-    # BM25 keyword retrieval.
-    bm25 = BM25Okapi(filtered_corpus)
+    bm25_index = get_bm25_index(clean_filter)
+
+    if bm25_index is None:
+
+        logger.info("BM25 index unavailable. Returning semantic results.")
+
+        return semantic_results[:top_k]
+
+    bm25 = bm25_index["bm25"]
+    indexed_documents = bm25_index["documents"]
 
     bm25_scores = bm25.get_scores(tokenized_query)
 
@@ -347,20 +572,12 @@ def hybrid_search(
         reverse=True,
     )
 
-    keyword_results = []
+    keyword_results = [indexed_documents[index] for index in ranked_indices[:top_k]]
 
-    for ranked_index in ranked_indices[:top_k]:
+    # --------------------------------------------------------
+    # STEP 3: Reciprocal Rank Fusion
+    # --------------------------------------------------------
 
-        original_index = valid_indices[ranked_index]
-
-        document = Document(
-            page_content=documents[original_index],
-            metadata=metadatas[original_index] or {},
-        )
-
-        keyword_results.append(document)
-
-    # Combine both retrieval rankings.
     fused_results = reciprocal_rank_fusion(
         semantic_results=semantic_results,
         keyword_results=keyword_results,
@@ -378,7 +595,7 @@ def hybrid_search(
 
 
 # ============================================================
-# 7. CONVERSATION HISTORY
+# 9. CONVERSATION HISTORY
 # ============================================================
 
 
@@ -410,7 +627,7 @@ def convert_chat_history(chat_history) -> List:
 
 
 # ============================================================
-# 8. QUERY REWRITING PROMPT
+# 10. QUERY REWRITING PROMPT
 # ============================================================
 
 CONTEXTUALIZE_Q_SYSTEM_PROMPT = """
@@ -442,7 +659,7 @@ contextualize_q_prompt = ChatPromptTemplate.from_messages(
 
 
 # ============================================================
-# 9. RAG GENERATION PROMPT
+# 11. RAG GENERATION PROMPT
 # ============================================================
 
 QA_SYSTEM_PROMPT = """
@@ -484,11 +701,13 @@ qa_prompt = ChatPromptTemplate.from_messages(
 
 
 # ============================================================
-# 10. QUESTION REWRITING CHAIN
+# 12. QUESTION REWRITING CHAIN
 # ============================================================
 
 
-def get_question_rewriter(model: Optional[str] = None):
+def get_question_rewriter(
+    model: Optional[str] = None,
+):
     """Build the conversational question rewriting chain."""
 
     llm = get_llm(model)
@@ -497,11 +716,13 @@ def get_question_rewriter(model: Optional[str] = None):
 
 
 # ============================================================
-# 11. ANSWER GENERATION CHAIN
+# 13. ANSWER GENERATION CHAIN
 # ============================================================
 
 
-def get_answer_chain(model: Optional[str] = None):
+def get_answer_chain(
+    model: Optional[str] = None,
+):
     """Build the document-based answer generation chain."""
 
     llm = get_llm(model)
@@ -513,11 +734,13 @@ def get_answer_chain(model: Optional[str] = None):
 
 
 # ============================================================
-# 12. SOURCE EXTRACTION
+# 14. SOURCE EXTRACTION
 # ============================================================
 
 
-def extract_sources(documents: List[Document]) -> List[dict]:
+def extract_sources(
+    documents: List[Document],
+) -> List[dict]:
     """Extract unique source metadata from retrieved chunks."""
 
     sources = []
@@ -532,6 +755,7 @@ def extract_sources(documents: List[Document]) -> List[dict]:
         chunk_index = metadata.get("chunk_index")
 
         source_identifier = (
+            metadata.get("file_id"),
             source,
             page,
             chunk_index,
@@ -555,7 +779,7 @@ def extract_sources(documents: List[Document]) -> List[dict]:
 
 
 # ============================================================
-# 13. SEQUENTIAL RAG EXECUTION
+# 15. SEQUENTIAL RAG EXECUTION
 # ============================================================
 
 
@@ -587,7 +811,7 @@ def execute_rag(
 
     clean_filter = normalize_metadata_filter(metadata_filter)
 
-    selected_strategy = retrieval_strategy or RETRIEVAL_STRATEGY
+    selected_strategy = (retrieval_strategy or RETRIEVAL_STRATEGY).lower()
 
     selected_top_k = top_k if top_k is not None else TOP_K
 
@@ -697,6 +921,7 @@ def execute_rag(
         )
 
     else:
+
         retrieved_documents = retrieved_documents[:selected_top_k]
 
     # --------------------------------------------------------

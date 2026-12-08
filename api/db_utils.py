@@ -12,12 +12,17 @@ from typing import Optional, List, Dict, Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
 
-DB_NAME = Path(os.getenv("DATABASE_PATH", str(BASE_DIR / "rag_app.db")))
+# Handle missing or empty DATABASE_PATH correctly.
+DATABASE_PATH_ENV = os.getenv("DATABASE_PATH", "").strip()
 
-DB_NAME.parent.mkdir(
-    parents=True,
-    exist_ok=True,
+DB_NAME = (
+    Path(DATABASE_PATH_ENV).expanduser()
+    if DATABASE_PATH_ENV
+    else BASE_DIR / "rag_app.db"
 )
+
+# Create the parent directory if it does not exist.
+DB_NAME.parent.mkdir(parents=True, exist_ok=True)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +30,9 @@ DATABASE_TIMEOUT = float(os.getenv("DATABASE_TIMEOUT", "30"))
 
 if DATABASE_TIMEOUT <= 0:
     raise ValueError("DATABASE_TIMEOUT must be greater than zero.")
+
+if DB_NAME.exists() and DB_NAME.is_dir():
+    raise ValueError(f"Database path points to a directory, not a file: {DB_NAME}")
 
 
 # ============================================================
@@ -348,7 +356,6 @@ def get_chat_history(
     messages = []
 
     for row in rows:
-
         messages.extend(
             [
                 {

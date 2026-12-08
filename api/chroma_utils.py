@@ -34,32 +34,47 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 CHROMA_DB_PATH = BASE_DIR / "chroma_db"
 
-COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME", "rag_documents")
+COLLECTION_NAME = os.getenv(
+    "CHROMA_COLLECTION_NAME",
+    "rag_documents",
+).strip()
 
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
 EMBEDDING_MODEL = os.getenv(
     "EMBEDDING_MODEL",
     "gemini-embedding-001",
-)
+).strip()
 
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
 
 MAX_EMBEDDING_RETRIES = int(os.getenv("EMBEDDING_MAX_RETRIES", "5"))
+
 RETRY_BASE_DELAY = float(os.getenv("EMBEDDING_RETRY_DELAY", "2"))
 
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "10"))
+
 EMBEDDING_BATCH_DELAY = float(os.getenv("EMBEDDING_BATCH_DELAY", "2"))
+
+# Protect embedding calls and Chroma write operations.
+embedding_lock = threading.RLock()
+chroma_write_lock = threading.RLock()
 
 
 def validate_configuration():
-    """Validate configuration before initializing ChromaDB."""
+    """Validate environment configuration."""
 
     if not GOOGLE_API_KEY:
         raise EnvironmentError(
             "GOOGLE_API_KEY not found. Configure it in your .env file."
         )
+
+    if not COLLECTION_NAME:
+        raise ValueError("CHROMA_COLLECTION_NAME cannot be empty.")
+
+    if not EMBEDDING_MODEL:
+        raise ValueError("EMBEDDING_MODEL cannot be empty.")
 
     if CHUNK_SIZE <= 0:
         raise ValueError("CHUNK_SIZE must be greater than zero.")
@@ -89,13 +104,11 @@ validate_configuration()
 # 2. EMBEDDING CONFIGURATION
 # ============================================================
 
-embedding_lock = threading.RLock()
-
 
 class RetryGoogleEmbeddings(Embeddings):
     """
-    Gemini embedding wrapper with retry handling for
-    temporary API and network failures.
+    Gemini embedding wrapper with retry handling
+    for temporary API and network failures.
     """
 
     def __init__(
@@ -163,7 +176,10 @@ class RetryGoogleEmbeddings(Embeddings):
         operation: Callable,
         operation_name: str,
     ):
-        for attempt in range(1, self.max_retries + 1):
+        for attempt in range(
+            1,
+            self.max_retries + 1,
+        ):
 
             try:
                 with embedding_lock:
@@ -171,7 +187,9 @@ class RetryGoogleEmbeddings(Embeddings):
 
             except Exception as error:
 
-                if attempt >= self.max_retries or not self._is_retryable_error(error):
+                retryable = self._is_retryable_error(error)
+
+                if attempt >= self.max_retries or not retryable:
                     logger.exception(
                         "Embedding operation failed | " "Operation: %s | Attempt: %d",
                         operation_name,
@@ -188,7 +206,6 @@ class RetryGoogleEmbeddings(Embeddings):
                     server_delay,
                 )
 
-                # Small random delay helps avoid synchronized retries.
                 delay += random.uniform(0, 1)
 
                 logger.warning(
@@ -264,6 +281,7 @@ def get_text_splitter(
     chunk_overlap: Optional[int] = None,
 ):
     size = chunk_size if chunk_size is not None else CHUNK_SIZE
+
     overlap = chunk_overlap if chunk_overlap is not None else CHUNK_OVERLAP
 
     if size <= 0:
@@ -278,7 +296,13 @@ def get_text_splitter(
         chunk_size=size,
         chunk_overlap=overlap,
         length_function=len,
-        separators=["\n\n", "\n", ". ", " ", ""],
+        separators=[
+            "\n\n",
+            "\n",
+            ". ",
+            " ",
+            "",
+        ],
     )
 
 
@@ -290,8 +314,9 @@ def get_text_splitter(
 def load_document(
     file_path: str,
 ) -> List[Document]:
+    """Load supported document formats."""
 
-    path = Path(file_path)
+    path = Path(file_path).expanduser()
 
     if not path.exists():
         raise FileNotFoundError(f"Document not found: {path}")
@@ -301,24 +326,24 @@ def load_document(
 
     extension = path.suffix.lower()
 
-    if extension == ".pdf":
-        loader = PyPDFLoader(str(path))
+    loaders = {
+        ".pdf": PyPDFLoader,
+        ".docx": Docx2txtLoader,
+        ".html": UnstructuredHTMLLoader,
+    }
 
-    elif extension == ".docx":
-        loader = Docx2txtLoader(str(path))
+    loader_class = loaders.get(extension)
 
-    elif extension == ".html":
-        loader = UnstructuredHTMLLoader(str(path))
-
-    else:
+    if loader_class is None:
         raise ValueError(f"Unsupported file format: {extension}")
 
+    loader = loader_class(str(path))
     documents = loader.load()
 
     if not documents:
         raise ValueError("No content could be extracted from the document.")
 
-    # Convert zero-based PDF page numbers to one-based numbering.
+    # Normalize PDF page numbers to one-based numbering.
     for document in documents:
 
         if "page" in document.metadata:
@@ -332,13 +357,22 @@ def load_document(
                     document.metadata.get("page"),
                 )
 
+    usable_documents = [
+        document
+        for document in documents
+        if document.page_content and document.page_content.strip()
+    ]
+
+    if not usable_documents:
+        raise ValueError("The document contains no extractable text.")
+
     logger.info(
         "Document loaded | Filename: %s | Pages: %d",
         path.name,
-        len(documents),
+        len(usable_documents),
     )
 
-    return documents
+    return usable_documents
 
 
 # ============================================================
@@ -351,6 +385,7 @@ def load_and_split_document(
     chunk_size: Optional[int] = None,
     chunk_overlap: Optional[int] = None,
 ) -> List[Document]:
+    """Load and split a document into text chunks."""
 
     documents = load_document(file_path)
 
@@ -361,14 +396,15 @@ def load_and_split_document(
 
     chunks = splitter.split_documents(documents)
 
-    # Remove empty chunks.
-    chunks = [chunk for chunk in chunks if chunk.page_content.strip()]
+    chunks = [
+        chunk for chunk in chunks if chunk.page_content and chunk.page_content.strip()
+    ]
 
     if not chunks:
         raise ValueError("Document splitting generated no usable chunks.")
 
     logger.info(
-        "Document split completed | File: %s | " "Pages: %d | Chunks: %d",
+        "Document split completed | " "File: %s | Pages: %d | Chunks: %d",
         file_path,
         len(documents),
         len(chunks),
@@ -390,14 +426,18 @@ def index_document_to_chroma(
     """
     Load, split, and index a document into ChromaDB.
 
-    Deterministic chunk IDs help prevent duplicate chunks
-    when indexing is retried.
+    Deterministic chunk IDs help avoid creating duplicate
+    chunk records when indexing is retried.
     """
 
-    try:
-        if file_id <= 0:
-            raise ValueError("file_id must be a positive integer.")
+    if not isinstance(file_id, int) or isinstance(file_id, bool) or file_id <= 0:
+        logger.error(
+            "Invalid file_id supplied for indexing: %s",
+            file_id,
+        )
+        return False
 
+    try:
         chunks = load_and_split_document(file_path)
 
         source_filename = original_filename or Path(file_path).name
@@ -413,13 +453,15 @@ def index_document_to_chroma(
             )
 
         total_chunks = len(chunks)
+
         total_batches = (
             total_chunks + EMBEDDING_BATCH_SIZE - 1
         ) // EMBEDDING_BATCH_SIZE
 
         logger.info(
-            "Starting document indexing | File ID: %s | "
-            "Chunks: %d | Batch size: %d | Batches: %d",
+            "Starting document indexing | "
+            "File ID: %s | Chunks: %d | "
+            "Batch size: %d | Batches: %d",
             file_id,
             total_chunks,
             EMBEDDING_BATCH_SIZE,
@@ -447,7 +489,7 @@ def index_document_to_chroma(
             ]
 
             logger.info(
-                "Indexing batch %d/%d | File ID: %s | " "Chunk range: %d-%d",
+                "Indexing batch %d/%d | " "File ID: %s | Chunk range: %d-%d",
                 batch_number,
                 total_batches,
                 file_id,
@@ -455,10 +497,11 @@ def index_document_to_chroma(
                 end - 1,
             )
 
-            vectorstore.add_documents(
-                documents=batch,
-                ids=batch_ids,
-            )
+            with chroma_write_lock:
+                vectorstore.add_documents(
+                    documents=batch,
+                    ids=batch_ids,
+                )
 
             logger.info(
                 "Batch indexed successfully | " "File ID: %s | Batch: %d/%d",
@@ -487,7 +530,7 @@ def index_document_to_chroma(
             file_id,
         )
 
-        # Roll back partially indexed chunks.
+        # Attempt to remove partially indexed chunks.
         try:
             delete_doc_from_chroma(file_id)
 
@@ -513,29 +556,38 @@ def index_document_to_chroma(
 def delete_doc_from_chroma(
     file_id: int,
 ) -> bool:
+    """Delete all chunks belonging to a document."""
+
+    if not isinstance(file_id, int) or isinstance(file_id, bool) or file_id <= 0:
+        logger.error(
+            "Invalid file_id supplied for deletion: %s",
+            file_id,
+        )
+        return False
 
     try:
-        if file_id <= 0:
-            raise ValueError("file_id must be a positive integer.")
+        with chroma_write_lock:
 
-        existing_documents = vectorstore.get(
-            where={"file_id": file_id},
-            include=["metadatas"],
-        )
-
-        document_ids = existing_documents.get("ids", [])
-
-        if not document_ids:
-            logger.warning(
-                "No chunks found for File ID: %s",
-                file_id,
+            existing_documents = vectorstore.get(
+                where={"file_id": file_id},
+                include=["metadatas"],
             )
 
-            return False
+            document_ids = existing_documents.get(
+                "ids",
+                [],
+            )
 
-        vectorstore.delete(
-            ids=document_ids,
-        )
+            if not document_ids:
+                logger.warning(
+                    "No chunks found for File ID: %s",
+                    file_id,
+                )
+                return False
+
+            vectorstore.delete(
+                ids=document_ids,
+            )
 
         logger.info(
             "Document deleted from ChromaDB | " "File ID: %s | Chunks deleted: %d",
@@ -563,11 +615,12 @@ def delete_doc_from_chroma(
 def get_document_chunk_count(
     file_id: int,
 ) -> int:
+    """Return the number of indexed chunks for a document."""
+
+    if not isinstance(file_id, int) or isinstance(file_id, bool) or file_id <= 0:
+        return 0
 
     try:
-        if file_id <= 0:
-            return 0
-
         result = vectorstore.get(
             where={"file_id": file_id},
             include=["metadatas"],

@@ -6,8 +6,23 @@ from api_utils import (
     delete_document,
 )
 
+RETRIEVAL_OPTIONS = {
+    "MMR": "mmr",
+    "Similarity": "similarity",
+    "Similarity Score Threshold": "similarity_score_threshold",
+    "Hybrid (Semantic + BM25)": "hybrid",
+}
+
+RETRIEVAL_DESCRIPTIONS = {
+    "mmr": "Balances relevance and diversity in retrieved chunks.",
+    "similarity": "Retrieves chunks most similar to your question.",
+    "similarity_score_threshold": "Retrieves chunks above a similarity threshold.",
+    "hybrid": "Combines semantic search with keyword-based BM25 retrieval.",
+}
+
 
 def display_sidebar():
+    """Render model, retrieval, upload, and document management controls."""
 
     st.sidebar.title("RAG Configuration")
 
@@ -15,20 +30,47 @@ def display_sidebar():
     # 1. MODEL SELECTION
     # --------------------------------------------------
 
-    model_options = [
-        "gemini-2.5-flash",
-    ]
+    st.sidebar.subheader("Language Model")
 
     st.sidebar.selectbox(
         "Select LLM",
-        options=model_options,
+        options=["gemini-2.5-flash"],
         key="model",
     )
 
     st.sidebar.divider()
 
     # --------------------------------------------------
-    # 2. DOCUMENT UPLOAD
+    # 2. RETRIEVAL CONFIGURATION
+    # --------------------------------------------------
+
+    st.sidebar.subheader("Retrieval Configuration")
+
+    selected_label = st.sidebar.selectbox(
+        "Retrieval Strategy",
+        options=list(RETRIEVAL_OPTIONS.keys()),
+        index=list(RETRIEVAL_OPTIONS.values()).index(
+            st.session_state.get("retrieval_strategy", "mmr")
+        ),
+    )
+
+    st.session_state.retrieval_strategy = RETRIEVAL_OPTIONS[selected_label]
+
+    st.sidebar.caption(RETRIEVAL_DESCRIPTIONS[st.session_state.retrieval_strategy])
+
+    st.sidebar.slider(
+        "Number of chunks (Top-K)",
+        min_value=1,
+        max_value=20,
+        value=int(st.session_state.get("top_k", 4)),
+        key="top_k",
+        help="Number of retrieved chunks used to generate the answer.",
+    )
+
+    st.sidebar.divider()
+
+    # --------------------------------------------------
+    # 3. DOCUMENT UPLOAD
     # --------------------------------------------------
 
     st.sidebar.subheader("Upload Documents")
@@ -45,21 +87,22 @@ def display_sidebar():
     ):
 
         with st.spinner("Processing and indexing document..."):
-
             upload_response = upload_document(uploaded_file)
 
-            if upload_response:
+        if upload_response:
+            st.sidebar.success(
+                f"Successfully uploaded: "
+                f"{upload_response.get('filename', uploaded_file.name)}"
+            )
 
-                st.sidebar.success(
-                    f"Successfully uploaded: {upload_response['filename']}"
-                )
+            st.session_state.documents = list_documents()
 
-                st.session_state.documents = list_documents()
+            st.rerun()
 
     st.sidebar.divider()
 
     # --------------------------------------------------
-    # 3. DOCUMENT MANAGEMENT
+    # 4. DOCUMENT MANAGEMENT
     # --------------------------------------------------
 
     st.sidebar.subheader("Document Management")
@@ -68,14 +111,12 @@ def display_sidebar():
         "Refresh Documents",
         use_container_width=True,
     ):
-
         st.session_state.documents = list_documents()
 
     if "documents" not in st.session_state:
-
         st.session_state.documents = list_documents()
 
-    documents = st.session_state.documents
+    documents = st.session_state.documents or []
 
     if documents:
 
@@ -83,52 +124,69 @@ def display_sidebar():
 
         for document in documents:
 
-            with st.sidebar.expander(document["filename"]):
+            filename = document.get(
+                "filename",
+                "Unknown document",
+            )
 
-                st.write(f"Document ID: {document['id']}")
+            with st.sidebar.expander(filename):
+
+                st.write(f"Document ID: {document.get('id', 'N/A')}")
 
                 st.write(f"Status: {document.get('status', 'Unknown')}")
 
                 st.write(f"Chunks: {document.get('total_chunks', 0)}")
 
+                file_size = document.get("file_size")
+
+                if file_size is not None:
+                    try:
+                        size_mb = float(file_size) / (1024 * 1024)
+                        st.write(f"Size: {size_mb:.2f} MB")
+                    except (TypeError, ValueError):
+                        pass
+
         # --------------------------------------------------
-        # 4. DOCUMENT DELETION
+        # DOCUMENT DELETION
         # --------------------------------------------------
 
         document_options = {
-            f"{doc['filename']} (ID: {doc['id']})": doc["id"] for doc in documents
+            f"{doc.get('filename', 'Unknown')} " f"(ID: {doc.get('id')})": doc["id"]
+            for doc in documents
+            if doc.get("id") is not None
         }
 
-        selected_document = st.sidebar.selectbox(
-            "Select document to delete",
-            options=list(document_options.keys()),
-        )
+        if document_options:
 
-        if st.sidebar.button(
-            "Delete Selected Document",
-            use_container_width=True,
-        ):
+            selected_document = st.sidebar.selectbox(
+                "Select document to delete",
+                options=list(document_options.keys()),
+            )
 
-            selected_file_id = document_options[selected_document]
+            if st.sidebar.button(
+                "Delete Selected Document",
+                use_container_width=True,
+            ):
 
-            with st.spinner("Deleting document..."):
+                selected_file_id = document_options[selected_document]
 
-                delete_response = delete_document(selected_file_id)
+                with st.spinner("Deleting document..."):
+                    delete_response = delete_document(selected_file_id)
 
                 if delete_response:
-
                     st.sidebar.success("Document deleted successfully.")
 
                     st.session_state.documents = list_documents()
 
-    else:
+                    st.rerun()
 
+    else:
         st.sidebar.info("No documents uploaded yet.")
 
     st.sidebar.divider()
 
     # --------------------------------------------------
-    # 5. RETRIEVAL INFORMATION
+    # 5. SYSTEM INFORMATION
     # --------------------------------------------------
 
     st.sidebar.subheader("System Information")
@@ -142,7 +200,7 @@ def display_sidebar():
 
         **Framework:** LangChain
 
-        **Retrieval:** Hybrid / MMR
+        **Retrieval:** Configurable
 
         **Reranking:** Cross-Encoder
         """)
