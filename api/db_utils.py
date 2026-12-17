@@ -2,9 +2,9 @@ import logging
 import os
 import sqlite3
 
-from pathlib import Path
 from contextlib import contextmanager
-from typing import Optional, List, Dict, Any, Iterator
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
 
 # ============================================================
 # 1. DATABASE CONFIGURATION
@@ -12,7 +12,6 @@ from typing import Optional, List, Dict, Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
 
-# Handle missing or empty DATABASE_PATH correctly.
 DATABASE_PATH_ENV = os.getenv("DATABASE_PATH", "").strip()
 
 DB_NAME = (
@@ -21,7 +20,6 @@ DB_NAME = (
     else BASE_DIR / "rag_app.db"
 )
 
-# Create the parent directory if it does not exist.
 DB_NAME.parent.mkdir(parents=True, exist_ok=True)
 
 logger = logging.getLogger(__name__)
@@ -32,45 +30,58 @@ if DATABASE_TIMEOUT <= 0:
     raise ValueError("DATABASE_TIMEOUT must be greater than zero.")
 
 if DB_NAME.exists() and DB_NAME.is_dir():
-    raise ValueError(f"Database path points to a directory, not a file: {DB_NAME}")
+    raise ValueError(f"Database path points to a directory: {DB_NAME}")
+
+BUSY_TIMEOUT_MS = int(DATABASE_TIMEOUT * 1000)
 
 
 # ============================================================
-# 2. DATABASE CONNECTION
+# 2. DATABASE CONNECTION MANAGEMENT
 # ============================================================
 
 
 @contextmanager
 def get_db_connection() -> Iterator[sqlite3.Connection]:
     """
-    Create a database connection and manage transactions.
+    Create and manage a SQLite database connection.
 
-    Automatically commits successful operations and rolls back
-    transactions when an exception occurs.
+    Features:
+    - Configurable connection timeout.
+    - Foreign key enforcement.
+    - WAL-compatible connection settings.
+    - Automatic transaction commit.
+    - Automatic rollback on failure.
+    - Guaranteed connection closure.
     """
 
-    conn = sqlite3.connect(
-        str(DB_NAME),
-        timeout=DATABASE_TIMEOUT,
-    )
-
-    conn.row_factory = sqlite3.Row
+    conn = None
 
     try:
+        conn = sqlite3.connect(
+            str(DB_NAME),
+            timeout=DATABASE_TIMEOUT,
+        )
+
+        conn.row_factory = sqlite3.Row
+
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute(f"PRAGMA busy_timeout = {int(DATABASE_TIMEOUT * 1000)}")
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA synchronous = NORMAL")
 
         yield conn
 
         conn.commit()
 
     except Exception:
-        conn.rollback()
+        if conn is not None:
+            conn.rollback()
+
         logger.exception("Database transaction failed.")
         raise
 
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ============================================================
@@ -78,10 +89,22 @@ def get_db_connection() -> Iterator[sqlite3.Connection]:
 # ============================================================
 
 
-def initialize_database():
-    """Create database tables and apply required migrations."""
+def initialize_database() -> None:
+    """
+    Initialize database tables and indexes.
+
+    Also applies lightweight schema migrations for
+    previously created databases.
+    """
 
     with get_db_connection() as conn:
+
+        # WAL improves read/write concurrency.
+        conn.execute("PRAGMA journal_mode = WAL")
+
+        # ----------------------------------------------------
+        # Chat sessions
+        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -91,6 +114,10 @@ def initialize_database():
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # ----------------------------------------------------
+        # Conversation logs
+        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS application_logs (
@@ -107,6 +134,10 @@ def initialize_database():
             )
         """)
 
+        # ----------------------------------------------------
+        # Document records
+        # ----------------------------------------------------
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS document_store (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -119,7 +150,10 @@ def initialize_database():
             )
         """)
 
-        # Schema migration for existing databases.
+        # ----------------------------------------------------
+        # Schema migrations
+        # ----------------------------------------------------
+
         document_columns = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(document_store)").fetchall()
@@ -131,30 +165,35 @@ def initialize_database():
                 ADD COLUMN file_size INTEGER DEFAULT 0
             """)
 
-        # Indexes for frequently queried columns.
-        conn.execute("""
+        # ----------------------------------------------------
+        # Database indexes
+        # ----------------------------------------------------
+
+        indexes = [
+            """
             CREATE INDEX IF NOT EXISTS
             idx_application_logs_session
             ON application_logs(session_id)
-        """)
-
-        conn.execute("""
+            """,
+            """
             CREATE INDEX IF NOT EXISTS
             idx_application_logs_created
             ON application_logs(created_at)
-        """)
-
-        conn.execute("""
+            """,
+            """
             CREATE INDEX IF NOT EXISTS
             idx_document_store_filename
             ON document_store(filename)
-        """)
-
-        conn.execute("""
+            """,
+            """
             CREATE INDEX IF NOT EXISTS
             idx_document_store_status
             ON document_store(status)
-        """)
+            """,
+        ]
+
+        for index_query in indexes:
+            conn.execute(index_query)
 
     logger.info(
         "Database initialized successfully | Path: %s",
@@ -171,12 +210,16 @@ def create_chat_session(
     session_id: str,
     title: str = "New Conversation",
 ) -> str:
+    """Create a new chat session if it does not already exist."""
 
-    if not session_id or not session_id.strip():
+    if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id cannot be empty.")
 
-    if not title or not title.strip():
+    if not isinstance(title, str) or not title.strip():
         title = "New Conversation"
+
+    session_id = session_id.strip()
+    title = title.strip()
 
     with get_db_connection() as conn:
 
@@ -188,13 +231,14 @@ def create_chat_session(
             )
             VALUES (?, ?)
             """,
-            (session_id, title.strip()),
+            (session_id, title),
         )
 
     return session_id
 
 
 def get_all_chat_sessions() -> List[Dict[str, Any]]:
+    """Retrieve all chat sessions, newest activity first."""
 
     with get_db_connection() as conn:
 
@@ -210,6 +254,10 @@ def get_all_chat_sessions() -> List[Dict[str, Any]]:
 def get_chat_session(
     session_id: str,
 ) -> Optional[Dict[str, Any]]:
+    """Retrieve a particular chat session."""
+
+    if not session_id:
+        return None
 
     with get_db_connection() as conn:
 
@@ -228,6 +276,10 @@ def get_chat_session(
 def delete_chat_session(
     session_id: str,
 ) -> bool:
+    """Delete a chat session and its associated conversation logs."""
+
+    if not session_id:
+        return False
 
     with get_db_connection() as conn:
 
@@ -246,9 +298,13 @@ def update_chat_session_title(
     session_id: str,
     title: str,
 ) -> bool:
+    """Update a chat session's title."""
 
-    if not title or not title.strip():
+    if not isinstance(title, str) or not title.strip():
         raise ValueError("Session title cannot be empty.")
+
+    if not session_id:
+        return False
 
     with get_db_connection() as conn:
 
@@ -275,20 +331,31 @@ def insert_application_logs(
     user_query: str,
     gpt_response: str,
     model: str,
-):
-    """Save a user query and its assistant response."""
+) -> None:
+    """
+    Save a user query and its corresponding AI response.
 
-    if not session_id or not session_id.strip():
+    The session and conversation log are handled
+    in a single database transaction.
+    """
+
+    if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id cannot be empty.")
 
-    if not user_query or not user_query.strip():
+    if not isinstance(user_query, str) or not user_query.strip():
         raise ValueError("user_query cannot be empty.")
 
-    if gpt_response is None:
-        raise ValueError("gpt_response cannot be None.")
+    if not isinstance(gpt_response, str):
+        raise ValueError("gpt_response must be a string.")
+
+    if not gpt_response.strip():
+        raise ValueError("gpt_response cannot be empty.")
+
+    session_id = session_id.strip()
 
     with get_db_connection() as conn:
 
+        # Create session if it does not exist.
         conn.execute(
             """
             INSERT OR IGNORE INTO chat_sessions (session_id)
@@ -297,6 +364,7 @@ def insert_application_logs(
             (session_id,),
         )
 
+        # Store conversation exchange.
         conn.execute(
             """
             INSERT INTO application_logs (
@@ -315,6 +383,7 @@ def insert_application_logs(
             ),
         )
 
+        # Update session activity.
         conn.execute(
             """
             UPDATE chat_sessions
@@ -330,12 +399,21 @@ def get_chat_history(
     limit: int = 20,
 ) -> List[Dict[str, str]]:
     """
-    Retrieve the latest conversation exchanges.
+    Retrieve recent conversation exchanges.
 
-    limit represents the number of exchanges, not individual messages.
+    limit represents the number of exchanges,
+    not the number of individual messages.
+
+    Results are returned in chronological order.
     """
 
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        raise ValueError("limit must be an integer.")
+
     if limit <= 0:
+        return []
+
+    if not session_id:
         return []
 
     with get_db_connection() as conn:
@@ -351,11 +429,14 @@ def get_chat_history(
             (session_id, limit),
         ).fetchall()
 
+    # Reverse newest-first database results.
+    # The LLM receives conversation history chronologically.
     rows = list(reversed(rows))
 
     messages = []
 
     for row in rows:
+
         messages.extend(
             [
                 {
@@ -375,6 +456,10 @@ def get_chat_history(
 def get_session_message_count(
     session_id: str,
 ) -> int:
+    """Return the number of conversation exchanges in a session."""
+
+    if not session_id:
+        return 0
 
     with get_db_connection() as conn:
 
@@ -400,13 +485,24 @@ def insert_document_record(
     file_hash: Optional[str] = None,
     file_size: int = 0,
 ) -> int:
-    """Create a document record before indexing begins."""
+    """
+    Create a document record before vector indexing begins.
 
-    if not filename or not filename.strip():
+    file_hash is unique and helps prevent duplicate uploads.
+    """
+
+    if not isinstance(filename, str) or not filename.strip():
         raise ValueError("filename cannot be empty.")
+
+    if not isinstance(file_size, int) or isinstance(file_size, bool):
+        raise ValueError("file_size must be an integer.")
 
     if file_size < 0:
         raise ValueError("file_size cannot be negative.")
+
+    if file_hash is not None:
+        if not isinstance(file_hash, str) or not file_hash.strip():
+            raise ValueError("file_hash must be a non-empty string.")
 
     with get_db_connection() as conn:
 
@@ -427,7 +523,12 @@ def insert_document_record(
             ),
         )
 
-        return cursor.lastrowid
+        file_id = cursor.lastrowid
+
+        if file_id is None:
+            raise RuntimeError("Failed to create document record.")
+
+        return int(file_id)
 
 
 def update_document_status(
@@ -443,14 +544,22 @@ def update_document_status(
         "failed",
     }
 
-    if status not in allowed_statuses:
-        raise ValueError("Invalid document status.")
+    if not isinstance(file_id, int) or isinstance(file_id, bool):
+        raise ValueError("file_id must be an integer.")
 
     if file_id <= 0:
         raise ValueError("file_id must be positive.")
 
-    if total_chunks is not None and total_chunks < 0:
-        raise ValueError("total_chunks cannot be negative.")
+    if status not in allowed_statuses:
+        raise ValueError("Invalid document status.")
+
+    if total_chunks is not None:
+
+        if not isinstance(total_chunks, int) or isinstance(total_chunks, bool):
+            raise ValueError("total_chunks must be an integer.")
+
+        if total_chunks < 0:
+            raise ValueError("total_chunks cannot be negative.")
 
     with get_db_connection() as conn:
 
@@ -487,6 +596,13 @@ def update_document_status(
 def delete_document_record(
     file_id: int,
 ) -> bool:
+    """Delete a document's database record."""
+
+    if not isinstance(file_id, int) or isinstance(file_id, bool):
+        raise ValueError("file_id must be an integer.")
+
+    if file_id <= 0:
+        return False
 
     with get_db_connection() as conn:
 
@@ -504,6 +620,10 @@ def delete_document_record(
 def get_document_by_id(
     file_id: int,
 ) -> Optional[Dict[str, Any]]:
+    """Retrieve a document using its database ID."""
+
+    if not isinstance(file_id, int) or isinstance(file_id, bool):
+        return None
 
     with get_db_connection() as conn:
 
@@ -522,6 +642,7 @@ def get_document_by_id(
 def get_document_by_hash(
     file_hash: str,
 ) -> Optional[Dict[str, Any]]:
+    """Retrieve a document using its SHA-256 hash."""
 
     if not file_hash:
         return None
@@ -541,6 +662,7 @@ def get_document_by_hash(
 
 
 def get_all_documents() -> List[Dict[str, Any]]:
+    """Retrieve all uploaded document records."""
 
     with get_db_connection() as conn:
 
@@ -554,7 +676,7 @@ def get_all_documents() -> List[Dict[str, Any]]:
                 total_chunks,
                 status
             FROM document_store
-            ORDER BY upload_timestamp DESC
+            ORDER BY upload_timestamp DESC, id DESC
         """).fetchall()
 
     return [dict(row) for row in rows]
@@ -567,7 +689,7 @@ def list_documents() -> List[Dict[str, Any]]:
 
 
 # ============================================================
-# 7. DATABASE INITIALIZATION
+# 7. INITIALIZE DATABASE
 # ============================================================
 
 initialize_database()

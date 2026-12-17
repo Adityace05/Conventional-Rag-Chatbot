@@ -1,6 +1,7 @@
 import logging
 import os
 import threading
+
 from typing import List, Optional
 
 import numpy as np
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 RERANKER_MODEL = os.getenv(
     "RERANKER_MODEL",
     "cross-encoder/ms-marco-MiniLM-L-6-v2",
-)
+).strip()
 
 RERANKER_TOP_N = int(os.getenv("RERANKER_TOP_N", "20"))
 
@@ -30,7 +31,10 @@ RERANKER_BATCH_SIZE = int(os.getenv("RERANKER_BATCH_SIZE", "16"))
 
 RERANKER_MAX_LENGTH = int(os.getenv("RERANKER_MAX_LENGTH", "512"))
 
-RERANKER_ENABLED = os.getenv("RERANK_ENABLED", "true").strip().lower() in {
+RERANKER_ENABLED = os.getenv(
+    "RERANK_ENABLED",
+    "true",
+).strip().lower() in {
     "true",
     "1",
     "yes",
@@ -43,7 +47,7 @@ RERANKER_ENABLED = os.getenv("RERANK_ENABLED", "true").strip().lower() in {
 # ============================================================
 
 
-def validate_configuration():
+def validate_configuration() -> None:
     """Validate Cross-Encoder configuration."""
 
     if not RERANKER_MODEL:
@@ -79,7 +83,9 @@ def get_reranker() -> CrossEncoder:
     """
     Load the Cross-Encoder lazily.
 
-    The model is loaded once and reused across requests.
+    The model is initialized only when reranking is first required.
+
+    Subsequent requests reuse the same model instance.
     """
 
     global _model
@@ -91,7 +97,7 @@ def get_reranker() -> CrossEncoder:
             if _model is None:
 
                 logger.info(
-                    "Loading Cross-Encoder model: %s",
+                    "Loading Cross-Encoder | Model: %s",
                     RERANKER_MODEL,
                 )
 
@@ -102,7 +108,7 @@ def get_reranker() -> CrossEncoder:
 
                 _model = model
 
-                logger.info("Cross-Encoder model loaded successfully.")
+                logger.info("Cross-Encoder loaded successfully.")
 
     return _model
 
@@ -115,7 +121,7 @@ def get_reranker() -> CrossEncoder:
 def validate_documents(
     documents: List[Document],
 ) -> List[Document]:
-    """Remove invalid and empty document chunks."""
+    """Remove invalid or empty document chunks."""
 
     if not isinstance(documents, list):
         raise TypeError("documents must be a list.")
@@ -125,7 +131,9 @@ def validate_documents(
     for document in documents:
 
         if not isinstance(document, Document):
+
             logger.warning("Skipping invalid document object.")
+
             continue
 
         if not isinstance(document.page_content, str):
@@ -140,7 +148,62 @@ def validate_documents(
 
 
 # ============================================================
-# 5. DOCUMENT RERANKING
+# 5. CROSS-ENCODER INFERENCE
+# ============================================================
+
+
+def calculate_relevance_scores(
+    query: str,
+    documents: List[Document],
+) -> np.ndarray:
+    """
+    Calculate query-document relevance scores.
+
+    Cross-Encoder jointly processes each query-document pair
+    rather than independently generating embeddings.
+    """
+
+    if not query or not query.strip():
+        raise ValueError("Query cannot be empty.")
+
+    if not documents:
+        return np.array([], dtype=np.float64)
+
+    reranker = get_reranker()
+
+    pairs = [
+        (
+            query.strip(),
+            document.page_content,
+        )
+        for document in documents
+    ]
+
+    with _inference_lock:
+
+        scores = reranker.predict(
+            pairs,
+            batch_size=RERANKER_BATCH_SIZE,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        )
+
+    scores = np.asarray(
+        scores,
+        dtype=np.float64,
+    ).reshape(-1)
+
+    if len(scores) != len(documents):
+        raise RuntimeError("Cross-Encoder returned an unexpected number of scores.")
+
+    if not np.isfinite(scores).all():
+        raise RuntimeError("Cross-Encoder returned invalid relevance scores.")
+
+    return scores
+
+
+# ============================================================
+# 6. DOCUMENT RERANKING
 # ============================================================
 
 
@@ -155,26 +218,29 @@ def rerank_documents(
 
     Args:
         query:
-            User query used to evaluate relevance.
+            User query.
 
         documents:
-            Candidate documents from the retrieval stage.
+            Candidate documents from initial retrieval.
 
         top_n:
-            Maximum number of candidates to rerank.
+            Maximum number of candidates considered.
 
         top_k:
-            Number of final documents to return.
+            Number of final documents returned.
 
     Returns:
-        Documents sorted by Cross-Encoder relevance score.
+        Documents sorted by relevance score.
     """
-
-    if not documents:
-        return []
 
     if not isinstance(query, str):
         raise TypeError("query must be a string.")
+
+    if not isinstance(documents, list):
+        raise TypeError("documents must be a list.")
+
+    if not documents:
+        return []
 
     candidate_limit = top_n if top_n is not None else RERANKER_TOP_N
 
@@ -194,10 +260,16 @@ def rerank_documents(
     ):
         raise ValueError("top_k must be a positive integer.")
 
+    # --------------------------------------------------------
+    # STEP 1: Validate candidates
+    # --------------------------------------------------------
+
     valid_documents = validate_documents(documents)
 
     if not valid_documents:
+
         logger.warning("No valid documents available for reranking.")
+
         return []
 
     candidates = valid_documents[:candidate_limit]
@@ -207,72 +279,71 @@ def rerank_documents(
         len(candidates),
     )
 
-    # Return retrieval results directly when reranking is disabled.
+    # --------------------------------------------------------
+    # STEP 2: Handle disabled reranking
+    # --------------------------------------------------------
+
     if not RERANKER_ENABLED:
+
         logger.info("Reranking disabled. Returning original retrieval order.")
+
         return candidates[:result_limit]
 
-    # No model inference is needed for a single candidate.
+    # --------------------------------------------------------
+    # STEP 3: Handle edge cases
+    # --------------------------------------------------------
+
     if len(candidates) == 1:
         return candidates[:result_limit]
 
     if not query.strip():
+
         logger.warning("Empty query received. Returning original retrieval order.")
+
         return candidates[:result_limit]
 
     try:
-        reranker = get_reranker()
 
-        query_text = query.strip()
-
-        pairs = [
-            (
-                query_text,
-                document.page_content,
-            )
-            for document in candidates
-        ]
+        # ----------------------------------------------------
+        # STEP 4: Calculate relevance scores
+        # ----------------------------------------------------
 
         logger.info(
             "Reranking started | Candidates: %d | Model: %s",
-            len(pairs),
+            len(candidates),
             RERANKER_MODEL,
         )
 
-        # Protect shared model inference across concurrent requests.
-        with _inference_lock:
-            scores = reranker.predict(
-                pairs,
-                batch_size=RERANKER_BATCH_SIZE,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
-
-        scores = np.asarray(
-            scores,
-            dtype=np.float64,
-        ).reshape(-1)
-
-        if len(scores) != len(candidates):
-            raise RuntimeError("Cross-Encoder returned an unexpected number of scores.")
-
-        if not np.isfinite(scores).all():
-            raise RuntimeError("Cross-Encoder returned invalid relevance scores.")
-
-        ranked_results = sorted(
-            zip(candidates, scores),
-            key=lambda item: float(item[1]),
-            reverse=True,
+        scores = calculate_relevance_scores(
+            query=query,
+            documents=candidates,
         )
+
+        # ----------------------------------------------------
+        # STEP 5: Sort documents by relevance
+        # ----------------------------------------------------
+
+        # Stable sorting preserves original retrieval order
+        # when two documents receive identical scores.
+        ranked_indices = np.argsort(
+            -scores,
+            kind="stable",
+        )
+
+        # ----------------------------------------------------
+        # STEP 6: Select final documents
+        # ----------------------------------------------------
 
         reranked_documents = []
 
-        for document, score in ranked_results[:result_limit]:
+        for index in ranked_indices[:result_limit]:
 
-            # Avoid modifying the original metadata dictionary.
+            document = candidates[int(index)]
+
+            # Preserve existing metadata.
             document.metadata = dict(document.metadata or {})
 
-            document.metadata["rerank_score"] = float(score)
+            document.metadata["rerank_score"] = float(scores[index])
 
             reranked_documents.append(document)
 
@@ -290,5 +361,5 @@ def rerank_documents(
             "Cross-Encoder reranking failed. " "Returning original retrieval results."
         )
 
-        # Keep the RAG pipeline functional if reranking fails.
+        # RAG remains functional if reranking fails.
         return candidates[:result_limit]

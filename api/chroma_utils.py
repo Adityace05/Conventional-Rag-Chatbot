@@ -32,7 +32,13 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-CHROMA_DB_PATH = BASE_DIR / "chroma_db"
+
+CHROMA_DB_PATH = Path(
+    os.getenv(
+        "CHROMA_DB_PATH",
+        str(BASE_DIR / "chroma_db"),
+    )
+).expanduser()
 
 COLLECTION_NAME = os.getenv(
     "CHROMA_COLLECTION_NAME",
@@ -53,17 +59,19 @@ MAX_EMBEDDING_RETRIES = int(os.getenv("EMBEDDING_MAX_RETRIES", "5"))
 
 RETRY_BASE_DELAY = float(os.getenv("EMBEDDING_RETRY_DELAY", "2"))
 
+MAX_RETRY_DELAY = float(os.getenv("EMBEDDING_MAX_RETRY_DELAY", "60"))
+
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "10"))
 
 EMBEDDING_BATCH_DELAY = float(os.getenv("EMBEDDING_BATCH_DELAY", "2"))
 
-# Protect embedding calls and Chroma write operations.
+# Protect concurrent embedding and ChromaDB write operations.
 embedding_lock = threading.RLock()
 chroma_write_lock = threading.RLock()
 
 
-def validate_configuration():
-    """Validate environment configuration."""
+def validate_configuration() -> None:
+    """Validate embedding and vector database configuration."""
 
     if not GOOGLE_API_KEY:
         raise EnvironmentError(
@@ -90,6 +98,9 @@ def validate_configuration():
     if RETRY_BASE_DELAY < 0:
         raise ValueError("EMBEDDING_RETRY_DELAY cannot be negative.")
 
+    if MAX_RETRY_DELAY <= 0:
+        raise ValueError("EMBEDDING_MAX_RETRY_DELAY must be greater than zero.")
+
     if EMBEDDING_BATCH_SIZE <= 0:
         raise ValueError("EMBEDDING_BATCH_SIZE must be greater than zero.")
 
@@ -101,14 +112,16 @@ validate_configuration()
 
 
 # ============================================================
-# 2. EMBEDDING CONFIGURATION
+# 2. GEMINI EMBEDDING CONFIGURATION
 # ============================================================
 
 
 class RetryGoogleEmbeddings(Embeddings):
     """
-    Gemini embedding wrapper with retry handling
-    for temporary API and network failures.
+    Gemini embedding wrapper with retry handling.
+
+    Handles temporary API failures, rate limits,
+    and network errors using exponential backoff.
     """
 
     def __init__(
@@ -129,6 +142,8 @@ class RetryGoogleEmbeddings(Embeddings):
 
     @staticmethod
     def _is_retryable_error(error: Exception) -> bool:
+        """Determine whether an API error is temporary."""
+
         message = str(error).lower()
 
         retryable_terms = [
@@ -150,7 +165,11 @@ class RetryGoogleEmbeddings(Embeddings):
         return any(term in message for term in retryable_terms)
 
     @staticmethod
-    def _get_server_retry_delay(error: Exception) -> float:
+    def _get_server_retry_delay(
+        error: Exception,
+    ) -> float:
+        """Extract retry delay when provided by the API."""
+
         message = str(error)
 
         patterns = [
@@ -161,6 +180,7 @@ class RetryGoogleEmbeddings(Embeddings):
         delays = []
 
         for pattern in patterns:
+
             matches = re.findall(
                 pattern,
                 message,
@@ -176,6 +196,8 @@ class RetryGoogleEmbeddings(Embeddings):
         operation: Callable,
         operation_name: str,
     ):
+        """Execute an embedding operation with retry handling."""
+
         for attempt in range(
             1,
             self.max_retries + 1,
@@ -189,24 +211,26 @@ class RetryGoogleEmbeddings(Embeddings):
 
                 retryable = self._is_retryable_error(error)
 
-                if attempt >= self.max_retries or not retryable:
+                if not retryable or attempt >= self.max_retries:
+
                     logger.exception(
                         "Embedding operation failed | " "Operation: %s | Attempt: %d",
                         operation_name,
                         attempt,
                     )
+
                     raise
 
                 exponential_delay = RETRY_BASE_DELAY * (2 ** (attempt - 1))
 
                 server_delay = self._get_server_retry_delay(error)
 
-                delay = max(
-                    exponential_delay,
-                    server_delay,
+                delay = min(
+                    max(exponential_delay, server_delay),
+                    MAX_RETRY_DELAY,
                 )
 
-                delay += random.uniform(0, 1)
+                delay += random.uniform(0, min(1, MAX_RETRY_DELAY - delay))
 
                 logger.warning(
                     "Temporary embedding failure | "
@@ -226,9 +250,13 @@ class RetryGoogleEmbeddings(Embeddings):
         self,
         texts: List[str],
     ) -> List[List[float]]:
+        """Generate embeddings for multiple document chunks."""
 
         if not texts:
             return []
+
+        if any(not isinstance(text, str) or not text.strip() for text in texts):
+            raise ValueError("Document texts must contain non-empty strings.")
 
         return self._run_with_retry(
             lambda: self.client.embed_documents(texts),
@@ -239,8 +267,9 @@ class RetryGoogleEmbeddings(Embeddings):
         self,
         text: str,
     ) -> List[float]:
+        """Generate an embedding for a search query."""
 
-        if not text or not text.strip():
+        if not isinstance(text, str) or not text.strip():
             raise ValueError("Query text cannot be empty.")
 
         return self._run_with_retry(
@@ -270,9 +299,15 @@ vectorstore = Chroma(
     embedding_function=embedding_function,
 )
 
+logger.info(
+    "ChromaDB initialized | Collection: %s | Path: %s",
+    COLLECTION_NAME,
+    CHROMA_DB_PATH,
+)
+
 
 # ============================================================
-# 4. TEXT SPLITTER
+# 4. TEXT SPLITTING
 # ============================================================
 
 
@@ -280,6 +315,8 @@ def get_text_splitter(
     chunk_size: Optional[int] = None,
     chunk_overlap: Optional[int] = None,
 ):
+    """Create a configurable recursive text splitter."""
+
     size = chunk_size if chunk_size is not None else CHUNK_SIZE
 
     overlap = chunk_overlap if chunk_overlap is not None else CHUNK_OVERLAP
@@ -289,7 +326,7 @@ def get_text_splitter(
 
     if overlap < 0 or overlap >= size:
         raise ValueError(
-            "Chunk overlap must be non-negative " "and smaller than chunk size."
+            "Chunk overlap must be non-negative and smaller than chunk size."
         )
 
     return RecursiveCharacterTextSplitter(
@@ -314,7 +351,7 @@ def get_text_splitter(
 def load_document(
     file_path: str,
 ) -> List[Document]:
-    """Load supported document formats."""
+    """Load supported PDF, DOCX, and HTML documents."""
 
     path = Path(file_path).expanduser()
 
@@ -338,20 +375,22 @@ def load_document(
         raise ValueError(f"Unsupported file format: {extension}")
 
     loader = loader_class(str(path))
+
     documents = loader.load()
 
     if not documents:
         raise ValueError("No content could be extracted from the document.")
 
-    # Normalize PDF page numbers to one-based numbering.
+    # Convert PDF page numbers from zero-based to one-based.
     for document in documents:
 
-        if "page" in document.metadata:
+        if extension == ".pdf" and "page" in document.metadata:
 
             try:
                 document.metadata["page"] = int(document.metadata["page"]) + 1
 
             except (TypeError, ValueError):
+
                 logger.warning(
                     "Could not normalize page number: %s",
                     document.metadata.get("page"),
@@ -367,7 +406,7 @@ def load_document(
         raise ValueError("The document contains no extractable text.")
 
     logger.info(
-        "Document loaded | Filename: %s | Pages: %d",
+        "Document loaded | Filename: %s | Pages/Sections: %d",
         path.name,
         len(usable_documents),
     )
@@ -385,7 +424,7 @@ def load_and_split_document(
     chunk_size: Optional[int] = None,
     chunk_overlap: Optional[int] = None,
 ) -> List[Document]:
-    """Load and split a document into text chunks."""
+    """Load a document and split it into smaller chunks."""
 
     documents = load_document(file_path)
 
@@ -404,7 +443,8 @@ def load_and_split_document(
         raise ValueError("Document splitting generated no usable chunks.")
 
     logger.info(
-        "Document split completed | " "File: %s | Pages: %d | Chunks: %d",
+        "Document splitting completed | "
+        "File: %s | Original sections: %d | Chunks: %d",
         file_path,
         len(documents),
         len(chunks),
@@ -424,23 +464,34 @@ def index_document_to_chroma(
     original_filename: Optional[str] = None,
 ) -> bool:
     """
-    Load, split, and index a document into ChromaDB.
+    Load, split, embed, and index a document into ChromaDB.
 
-    Deterministic chunk IDs help avoid creating duplicate
-    chunk records when indexing is retried.
+    Deterministic chunk IDs make indexing retries idempotent:
+    the same document ID and chunk index map to the same ID.
     """
 
     if not isinstance(file_id, int) or isinstance(file_id, bool) or file_id <= 0:
+
         logger.error(
             "Invalid file_id supplied for indexing: %s",
             file_id,
         )
+
         return False
 
     try:
+
+        # ----------------------------------------------------
+        # STEP 1: Load and split document
+        # ----------------------------------------------------
+
         chunks = load_and_split_document(file_path)
 
         source_filename = original_filename or Path(file_path).name
+
+        # ----------------------------------------------------
+        # STEP 2: Attach metadata
+        # ----------------------------------------------------
 
         for index, chunk in enumerate(chunks):
 
@@ -468,6 +519,10 @@ def index_document_to_chroma(
             total_batches,
         )
 
+        # ----------------------------------------------------
+        # STEP 3: Generate embeddings and store in ChromaDB
+        # ----------------------------------------------------
+
         for batch_number, start in enumerate(
             range(
                 0,
@@ -484,20 +539,21 @@ def index_document_to_chroma(
 
             batch = chunks[start:end]
 
+            # Deterministic IDs.
             batch_ids = [
                 f"document_{file_id}_chunk_{index}" for index in range(start, end)
             ]
 
             logger.info(
-                "Indexing batch %d/%d | " "File ID: %s | Chunk range: %d-%d",
+                "Indexing batch | File ID: %s | " "Batch: %d/%d | Chunks: %d",
+                file_id,
                 batch_number,
                 total_batches,
-                file_id,
-                start,
-                end - 1,
+                len(batch),
             )
 
             with chroma_write_lock:
+
                 vectorstore.add_documents(
                     documents=batch,
                     ids=batch_ids,
@@ -510,15 +566,30 @@ def index_document_to_chroma(
                 total_batches,
             )
 
+            # Small delay to reduce API rate-limit pressure.
             if batch_number < total_batches and EMBEDDING_BATCH_DELAY > 0:
+
                 time.sleep(EMBEDDING_BATCH_DELAY)
+
+        # ----------------------------------------------------
+        # STEP 4: Verify indexing
+        # ----------------------------------------------------
+
+        indexed_count = get_document_chunk_count(file_id)
+
+        if indexed_count != total_chunks:
+
+            raise RuntimeError(
+                f"Chunk verification failed. "
+                f"Expected {total_chunks}, found {indexed_count}."
+            )
 
         logger.info(
             "Document indexed successfully | "
             "File ID: %s | Filename: %s | Chunks: %d",
             file_id,
             source_filename,
-            total_chunks,
+            indexed_count,
         )
 
         return True
@@ -530,18 +601,20 @@ def index_document_to_chroma(
             file_id,
         )
 
-        # Attempt to remove partially indexed chunks.
-        try:
-            delete_doc_from_chroma(file_id)
+        # Attempt rollback of partially indexed chunks.
+        cleanup_success = delete_doc_from_chroma(file_id)
 
-            logger.warning(
-                "Rollback attempted for File ID: %s",
+        if cleanup_success:
+
+            logger.info(
+                "Partial indexing rollback completed | File ID: %s",
                 file_id,
             )
 
-        except Exception:
-            logger.exception(
-                "Rollback failed | File ID: %s",
+        else:
+
+            logger.warning(
+                "Partial indexing rollback could not be confirmed | " "File ID: %s",
                 file_id,
             )
 
@@ -556,20 +629,25 @@ def index_document_to_chroma(
 def delete_doc_from_chroma(
     file_id: int,
 ) -> bool:
-    """Delete all chunks belonging to a document."""
+    """Delete all indexed chunks belonging to a document."""
 
     if not isinstance(file_id, int) or isinstance(file_id, bool) or file_id <= 0:
+
         logger.error(
             "Invalid file_id supplied for deletion: %s",
             file_id,
         )
+
         return False
 
     try:
+
         with chroma_write_lock:
 
             existing_documents = vectorstore.get(
-                where={"file_id": file_id},
+                where={
+                    "file_id": file_id,
+                },
                 include=["metadatas"],
             )
 
@@ -579,10 +657,12 @@ def delete_doc_from_chroma(
             )
 
             if not document_ids:
-                logger.warning(
-                    "No chunks found for File ID: %s",
+
+                logger.info(
+                    "No indexed chunks found | File ID: %s",
                     file_id,
                 )
+
                 return False
 
             vectorstore.delete(
@@ -618,11 +698,15 @@ def get_document_chunk_count(
     """Return the number of indexed chunks for a document."""
 
     if not isinstance(file_id, int) or isinstance(file_id, bool) or file_id <= 0:
+
         return 0
 
     try:
+
         result = vectorstore.get(
-            where={"file_id": file_id},
+            where={
+                "file_id": file_id,
+            },
             include=["metadatas"],
         )
 

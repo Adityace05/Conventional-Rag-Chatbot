@@ -22,11 +22,18 @@ class ModelName(str, Enum):
 # 2. RETRIEVAL CONFIGURATION
 # ============================================================
 
+
 RetrievalStrategy = Literal[
     "similarity",
     "mmr",
     "similarity_score_threshold",
     "hybrid",
+]
+
+DocumentStatus = Literal[
+    "processing",
+    "completed",
+    "failed",
 ]
 
 
@@ -36,6 +43,9 @@ RetrievalStrategy = Literal[
 
 
 class QueryInput(BaseModel):
+    """
+    Validates incoming conversational RAG requests.
+    """
 
     question: str = Field(
         ...,
@@ -47,6 +57,7 @@ class QueryInput(BaseModel):
 
     session_id: Optional[str] = Field(
         default=None,
+        min_length=1,
         max_length=128,
         description=(
             "Existing conversation session ID. " "Leave empty to create a new session."
@@ -80,11 +91,44 @@ class QueryInput(BaseModel):
         extra="forbid",
     )
 
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value: str) -> str:
+
+        if not value:
+            raise ValueError("Question cannot be empty or contain only whitespace.")
+
+        return value
+
     @field_validator("session_id")
     @classmethod
-    def validate_session_id(cls, value):
-        if value is not None and not value.strip():
+    def validate_session_id(
+        cls,
+        value: Optional[str],
+    ) -> Optional[str]:
+
+        if value is None:
             return None
+
+        value = value.strip()
+
+        if not value:
+            return None
+
+        return value
+
+    @field_validator("metadata_filter")
+    @classmethod
+    def validate_metadata_filter(
+        cls,
+        value: Optional[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+
+        if value is None:
+            return None
+
+        if not value:
+            raise ValueError("Metadata filter cannot be an empty dictionary.")
 
         return value
 
@@ -95,9 +139,13 @@ class QueryInput(BaseModel):
 
 
 class SourceInfo(BaseModel):
+    """
+    Represents a document chunk used as answer context.
+    """
 
     filename: str = Field(
         ...,
+        min_length=1,
         description="Name of the source document.",
     )
 
@@ -119,8 +167,18 @@ class SourceInfo(BaseModel):
     )
 
     model_config = ConfigDict(
+        str_strip_whitespace=True,
         extra="ignore",
     )
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+
+        if not value:
+            raise ValueError("Source filename cannot be empty.")
+
+        return value
 
 
 # ============================================================
@@ -129,14 +187,20 @@ class SourceInfo(BaseModel):
 
 
 class QueryResponse(BaseModel):
+    """
+    Standard response returned by the chat endpoint.
+    """
 
     answer: str = Field(
         ...,
+        min_length=1,
         description="Generated answer.",
     )
 
     session_id: str = Field(
         ...,
+        min_length=1,
+        max_length=128,
         description="Conversation session identifier.",
     )
 
@@ -156,6 +220,11 @@ class QueryResponse(BaseModel):
         description="Number of chunks retrieved.",
     )
 
+    retrieval_strategy: Optional[RetrievalStrategy] = Field(
+        default=None,
+        description="Retrieval strategy used for this request.",
+    )
+
     model_config = ConfigDict(
         extra="ignore",
     )
@@ -167,6 +236,9 @@ class QueryResponse(BaseModel):
 
 
 class DocumentInfo(BaseModel):
+    """
+    Represents an uploaded document and its indexing status.
+    """
 
     id: int = Field(
         ...,
@@ -176,6 +248,7 @@ class DocumentInfo(BaseModel):
 
     filename: str = Field(
         ...,
+        min_length=1,
         description="Original uploaded filename.",
     )
 
@@ -184,7 +257,7 @@ class DocumentInfo(BaseModel):
         description="Document upload timestamp.",
     )
 
-    status: Optional[str] = Field(
+    status: Optional[DocumentStatus] = Field(
         default=None,
         description="Document indexing status.",
     )
@@ -202,6 +275,7 @@ class DocumentInfo(BaseModel):
     )
 
     model_config = ConfigDict(
+        str_strip_whitespace=True,
         extra="ignore",
     )
 
@@ -212,6 +286,9 @@ class DocumentInfo(BaseModel):
 
 
 class DeleteFileRequest(BaseModel):
+    """
+    Validates document deletion requests.
+    """
 
     file_id: int = Field(
         ...,
@@ -222,6 +299,7 @@ class DeleteFileRequest(BaseModel):
 
     model_config = ConfigDict(
         extra="forbid",
+        strict=True,
     )
 
 
@@ -231,9 +309,13 @@ class DeleteFileRequest(BaseModel):
 
 
 class DocumentUploadResponse(BaseModel):
+    """
+    Response returned after document indexing.
+    """
 
     message: str = Field(
         ...,
+        min_length=1,
         description="Upload operation result message.",
     )
 
@@ -245,10 +327,11 @@ class DocumentUploadResponse(BaseModel):
 
     filename: str = Field(
         ...,
+        min_length=1,
         description="Original uploaded filename.",
     )
 
-    status: str = Field(
+    status: Literal["completed"] = Field(
         ...,
         description="Document indexing status.",
     )
@@ -266,9 +349,13 @@ class DocumentUploadResponse(BaseModel):
 
 
 class ErrorResponse(BaseModel):
+    """
+    Standardized API error response.
+    """
 
     detail: str = Field(
         ...,
+        min_length=1,
         description="Description of the error.",
     )
 
