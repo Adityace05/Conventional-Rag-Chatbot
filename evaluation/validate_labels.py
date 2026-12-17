@@ -3,7 +3,7 @@ import logging
 import sys
 
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from langchain_core.documents import Document
 
@@ -13,12 +13,8 @@ from langchain_core.documents import Document
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-sys.path.insert(
-    0,
-    str(PROJECT_ROOT),
-)
-
-from api.chroma_utils import vectorstore
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 DATASET_PATH = PROJECT_ROOT / "evaluation" / "dataset.json"
 
@@ -34,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(levelname)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
 
@@ -53,6 +49,7 @@ def load_dataset() -> Dict[str, Any]:
         "r",
         encoding="utf-8",
     ) as file:
+
         dataset = json.load(file)
 
     if not isinstance(dataset, dict):
@@ -79,8 +76,8 @@ def load_dataset() -> Dict[str, Any]:
         question = item.get("question")
         relevant_ids = item.get("relevant_chunk_ids")
 
-        if question_id is None:
-            raise ValueError(f"Missing question ID at index {index}.")
+        if not isinstance(question_id, str) or not question_id.strip():
+            raise ValueError(f"Invalid question ID at index {index}.")
 
         if question_id in seen_ids:
             raise ValueError(f"Duplicate question ID: {question_id}")
@@ -90,10 +87,8 @@ def load_dataset() -> Dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError(f"Invalid question for ID: {question_id}")
 
-        if not isinstance(relevant_ids, list):
-            raise ValueError(f"relevant_chunk_ids must be a list: {question_id}")
-
-        normalized_ids = []
+        if not isinstance(relevant_ids, list) or not relevant_ids:
+            raise ValueError(f"Missing relevant chunk labels: {question_id}")
 
         for chunk_id in relevant_ids:
 
@@ -102,27 +97,41 @@ def load_dataset() -> Dict[str, Any]:
                 or isinstance(chunk_id, bool)
                 or chunk_id < 0
             ):
-                raise ValueError(
-                    f"Invalid chunk ID for question {question_id}: " f"{chunk_id}"
-                )
+                raise ValueError(f"Invalid chunk ID for {question_id}: {chunk_id}")
 
-            normalized_ids.append(chunk_id)
-
-        if len(normalized_ids) != len(set(normalized_ids)):
-            raise ValueError(f"Duplicate relevant chunk IDs for {question_id}.")
+        if len(relevant_ids) != len(set(relevant_ids)):
+            raise ValueError(f"Duplicate relevant chunk IDs: {question_id}")
 
     return dataset
 
 
 # ============================================================
-# 4. CHUNK METADATA HELPERS
+# 4. VECTOR STORE INITIALIZATION
+# ============================================================
+
+
+def get_vectorstore():
+    """
+    Initialize the vector store only when required.
+
+    This keeps dataset validation and metric calculations
+    independent of ChromaDB and embedding model initialization.
+    """
+
+    from api.chroma_utils import vectorstore
+
+    return vectorstore
+
+
+# ============================================================
+# 5. CHUNK METADATA HELPERS
 # ============================================================
 
 
 def get_chunk_id(
     item: Any,
 ) -> Optional[int]:
-    """Extract the chunk index from a Document or metadata dictionary."""
+    """Extract chunk_index from a Document or metadata dictionary."""
 
     if isinstance(item, Document):
         metadata = item.metadata
@@ -138,23 +147,44 @@ def get_chunk_id(
 
     chunk_id = metadata.get("chunk_index")
 
-    try:
-        if chunk_id is None:
-            return None
+    if chunk_id is None:
+        return None
 
-        return int(chunk_id)
+    try:
+        normalized_id = int(chunk_id)
 
     except (TypeError, ValueError):
         return None
 
+    if normalized_id < 0:
+        return None
+
+    return normalized_id
+
+
+# ============================================================
+# 6. LOAD INDEXED CHUNKS
+# ============================================================
+
 
 def build_chunk_map(
     file_id: int,
+    db=None,
 ) -> Dict[int, Document]:
-    """Load indexed chunks for the selected document."""
+    """
+    Load all indexed chunks belonging to a document.
 
-    collection_data = vectorstore.get(
-        where={"file_id": file_id},
+    Returns:
+        Dictionary mapping chunk_index to LangChain Document.
+    """
+
+    if db is None:
+        db = get_vectorstore()
+
+    collection_data = db.get(
+        where={
+            "file_id": file_id,
+        },
         include=[
             "documents",
             "metadatas",
@@ -162,6 +192,7 @@ def build_chunk_map(
     )
 
     contents = collection_data.get("documents") or []
+
     metadatas = collection_data.get("metadatas") or []
 
     if len(contents) != len(metadatas):
@@ -169,10 +200,7 @@ def build_chunk_map(
 
     chunk_map = {}
 
-    for content, metadata in zip(
-        contents,
-        metadatas,
-    ):
+    for content, metadata in zip(contents, metadatas):
 
         if not isinstance(content, str) or not content.strip():
             continue
@@ -185,10 +213,19 @@ def build_chunk_map(
             logger.warning("Skipping chunk with missing or invalid chunk_index.")
             continue
 
-        if chunk_id in chunk_map:
+        actual_file_id = metadata.get("file_id")
+
+        if actual_file_id != file_id:
             logger.warning(
-                "Duplicate chunk index detected: %s",
-                chunk_id,
+                "Skipping chunk with unexpected file_id: %s",
+                actual_file_id,
+            )
+            continue
+
+        if chunk_id in chunk_map:
+            raise RuntimeError(
+                f"Duplicate chunk_index detected: {chunk_id}. "
+                "Chunk IDs must be unique within a document."
             )
 
         chunk_map[chunk_id] = Document(
@@ -200,7 +237,7 @@ def build_chunk_map(
 
 
 # ============================================================
-# 5. CHUNK DISPLAY
+# 7. CHUNK DISPLAY
 # ============================================================
 
 
@@ -213,8 +250,11 @@ def display_chunk(
     metadata = document.metadata or {}
 
     print(f"\n[{label}]")
+
     print(f"Chunk ID : {metadata.get('chunk_index')}")
+
     print(f"Page     : {metadata.get('page')}")
+
     print(f"Filename : {metadata.get('source')}")
 
     print("-" * 75)
@@ -228,7 +268,7 @@ def display_chunk(
 
 
 # ============================================================
-# 6. QUESTION VALIDATION
+# 8. QUESTION LABEL VALIDATION
 # ============================================================
 
 
@@ -236,31 +276,45 @@ def validate_question_labels(
     question_data: Dict[str, Any],
     chunk_map: Dict[int, Document],
 ):
-    """Check whether assigned relevant chunks exist."""
+    """
+    Check whether assigned relevant chunks exist in ChromaDB.
 
-    question_id = question_data["id"]
+    Returns:
+        relevant_ids, missing_ids
+    """
+
     relevant_ids = set(question_data["relevant_chunk_ids"])
 
-    missing_ids = sorted(relevant_ids - set(chunk_map.keys()))
+    indexed_ids = set(chunk_map.keys())
+
+    missing_ids = sorted(relevant_ids - indexed_ids)
 
     if missing_ids:
-        print(f"\n[WARNING] {question_id}: " f"Missing labelled chunks: {missing_ids}")
+        logger.warning(
+            "%s: Missing labelled chunks: %s",
+            question_data["id"],
+            missing_ids,
+        )
 
     return relevant_ids, missing_ids
 
 
 # ============================================================
-# 7. SEMANTIC RETRIEVAL VALIDATION
+# 9. RETRIEVAL
 # ============================================================
 
 
 def retrieve_candidates(
     question: str,
     file_id: int,
-):
-    """Retrieve top semantic search candidates for a question."""
+    db=None,
+) -> List[Document]:
+    """Retrieve the top semantic search candidates."""
 
-    return vectorstore.similarity_search(
+    if db is None:
+        db = get_vectorstore()
+
+    return db.similarity_search(
         query=question,
         k=TOP_K,
         filter={
@@ -269,28 +323,86 @@ def retrieve_candidates(
     )
 
 
+# ============================================================
+# 10. RETRIEVAL METRICS
+# ============================================================
+
+
+def calculate_metrics(
+    retrieved_ids: List[int],
+    relevant_ids: Set[int],
+    k: int = TOP_K,
+) -> Dict[str, float]:
+    """
+    Calculate Precision@K, Recall@K, MRR@K and Hit Rate@K.
+    """
+
+    if k <= 0:
+        raise ValueError("k must be positive.")
+
+    if not relevant_ids:
+        raise ValueError("At least one relevant chunk must be labelled.")
+
+    # Remove duplicate retrieved IDs while preserving ranking.
+    unique_ids = list(dict.fromkeys(retrieved_ids))
+
+    retrieved_at_k = unique_ids[:k]
+
+    matches = [chunk_id for chunk_id in retrieved_at_k if chunk_id in relevant_ids]
+
+    precision = len(matches) / k
+
+    recall = len(matches) / len(relevant_ids)
+
+    reciprocal_rank = 0.0
+
+    for rank, chunk_id in enumerate(
+        retrieved_at_k,
+        start=1,
+    ):
+
+        if chunk_id in relevant_ids:
+            reciprocal_rank = 1.0 / rank
+            break
+
+    hit_rate = 1.0 if matches else 0.0
+
+    return {
+        "precision": precision,
+        "recall": recall,
+        "mrr": reciprocal_rank,
+        "hit_rate": hit_rate,
+    }
+
+
+# ============================================================
+# 11. DISPLAY RETRIEVAL RESULTS
+# ============================================================
+
+
 def display_retrieval_results(
     question: str,
-    relevant_ids: set,
+    relevant_ids: Set[int],
     file_id: int,
+    db=None,
 ):
-    """Display semantic retrieval results and label matches."""
+    """Display retrieved candidates and calculate retrieval metrics."""
 
     retrieved_documents = retrieve_candidates(
         question=question,
         file_id=file_id,
+        db=db,
     )
 
-    if not retrieved_documents:
-        print("\nNo retrieval results found.")
-        return {
-            "retrieved": 0,
-            "labelled_matches": 0,
-        }
-
-    labelled_matches = 0
+    retrieved_ids = []
 
     print("\n2. TOP SEMANTIC RETRIEVAL CANDIDATES")
+
+    if not retrieved_documents:
+
+        print("\nNo retrieval results found.")
+
+    labelled_matches = 0
 
     for rank, document in enumerate(
         retrieved_documents,
@@ -299,13 +411,20 @@ def display_retrieval_results(
 
         chunk_id = get_chunk_id(document)
 
-        is_relevant = chunk_id in relevant_ids
+        is_relevant = chunk_id is not None and chunk_id in relevant_ids
 
         if is_relevant:
+
             status = "RELEVANT"
+
             labelled_matches += 1
+
         else:
+
             status = "NOT LABELLED"
+
+        if chunk_id is not None:
+            retrieved_ids.append(chunk_id)
 
         print(f"\nRank {rank} | {status}")
 
@@ -314,27 +433,43 @@ def display_retrieval_results(
             label=f"RETRIEVED RANK {rank}",
         )
 
+    if relevant_ids:
+
+        metrics = calculate_metrics(
+            retrieved_ids=retrieved_ids,
+            relevant_ids=relevant_ids,
+        )
+
+    else:
+
+        metrics = None
+
     return {
-        "retrieved": len(retrieved_documents),
+        "retrieved": len(retrieved_ids),
         "labelled_matches": labelled_matches,
+        "retrieved_ids": retrieved_ids,
+        "metrics": metrics,
     }
 
 
 # ============================================================
-# 8. MAIN VALIDATION PIPELINE
+# 12. MAIN VALIDATION PIPELINE
 # ============================================================
 
 
 def main():
-    """Validate retrieval labels against indexed ChromaDB chunks."""
+    """Validate ground-truth labels against indexed chunks."""
 
     dataset = load_dataset()
 
     file_id = dataset["file_id"]
+
     questions = dataset["questions"]
 
     print("=" * 85)
+
     print("RAG EVALUATION LABEL VALIDATION")
+
     print("=" * 85)
 
     print(f"Dataset   : {dataset.get('dataset_name', 'Unnamed dataset')}")
@@ -345,53 +480,87 @@ def main():
 
     print(f"Top-K     : {TOP_K}")
 
-    # Load chunks belonging only to the selected document.
-    chunk_map = build_chunk_map(file_id)
+    # Initialize ChromaDB.
+    db = get_vectorstore()
+
+    # Load all chunks belonging to the selected document.
+    chunk_map = build_chunk_map(
+        file_id=file_id,
+        db=db,
+    )
 
     print(f"\nIndexed chunks found: {len(chunk_map)}")
 
     if not chunk_map:
         raise RuntimeError(f"No indexed chunks found for file_id={file_id}.")
 
+    # --------------------------------------------------------
+    # Aggregate statistics
+    # --------------------------------------------------------
+
     total_labelled = 0
+
     total_missing = 0
-    total_retrieved_matches = 0
+
     total_retrieved = 0
+
+    total_retrieved_matches = 0
+
+    questions_with_missing_labels = 0
+
+    metric_results = {
+        "precision": [],
+        "recall": [],
+        "mrr": [],
+        "hit_rate": [],
+    }
+
+    # --------------------------------------------------------
+    # Process questions
+    # --------------------------------------------------------
 
     for question_data in questions:
 
         question_id = question_data["id"]
+
         question = question_data["question"]
 
         print("\n\n" + "=" * 85)
+
         print(f"{question_id}: {question}")
+
         print("=" * 85)
 
         relevant_ids, missing_ids = validate_question_labels(
-            question_data,
-            chunk_map,
+            question_data=question_data,
+            chunk_map=chunk_map,
         )
 
         total_labelled += len(relevant_ids)
+
         total_missing += len(missing_ids)
 
-        print("\nAssigned relevant chunks: " f"{sorted(relevant_ids)}")
+        if missing_ids:
+            questions_with_missing_labels += 1
 
-        # ------------------------------------------
+        print(f"\nAssigned relevant chunks: {sorted(relevant_ids)}")
+
+        print(f"Missing labelled chunks: {missing_ids}")
+
+        # ----------------------------------------------------
         # Assigned relevant chunks
-        # ------------------------------------------
+        # ----------------------------------------------------
 
         print("\n1. ASSIGNED RELEVANT CHUNKS")
-
-        if not relevant_ids:
-            print("No relevant chunks assigned to this question.")
 
         for chunk_id in sorted(relevant_ids):
 
             document = chunk_map.get(chunk_id)
 
             if document is None:
+
                 print(f"\n[WARNING] Chunk {chunk_id} not found.")
+
                 continue
 
             display_chunk(
@@ -399,26 +568,47 @@ def main():
                 label=f"ASSIGNED CHUNK {chunk_id}",
             )
 
-        # ------------------------------------------
+        # ----------------------------------------------------
         # Semantic retrieval candidates
-        # ------------------------------------------
+        # ----------------------------------------------------
 
         retrieval_stats = display_retrieval_results(
             question=question,
             relevant_ids=relevant_ids,
             file_id=file_id,
+            db=db,
         )
 
         total_retrieved += retrieval_stats["retrieved"]
 
         total_retrieved_matches += retrieval_stats["labelled_matches"]
 
+        metrics = retrieval_stats["metrics"]
+
+        if metrics is not None:
+
+            for metric, value in metrics.items():
+
+                metric_results[metric].append(value)
+
+            print("\n3. QUESTION-LEVEL METRICS")
+
+            print(f"Precision@{TOP_K}: {metrics['precision']:.4f}")
+
+            print(f"Recall@{TOP_K}: {metrics['recall']:.4f}")
+
+            print(f"MRR@{TOP_K}: {metrics['mrr']:.4f}")
+
+            print(f"Hit Rate@{TOP_K}: {metrics['hit_rate']:.4f}")
+
     # ========================================================
-    # 9. VALIDATION SUMMARY
+    # 13. VALIDATION SUMMARY
     # ========================================================
 
     print("\n\n" + "=" * 85)
+
     print("VALIDATION SUMMARY")
+
     print("=" * 85)
 
     print(f"Total questions              : {len(questions)}")
@@ -429,21 +619,25 @@ def main():
 
     print(f"Missing labelled chunks      : {total_missing}")
 
+    print(f"Questions with missing labels: {questions_with_missing_labels}")
+
     print(f"Total retrieved candidates   : {total_retrieved}")
 
     print(f"Retrieved labelled matches   : {total_retrieved_matches}")
 
-    if total_retrieved > 0:
+    print("\nMACRO-AVERAGED METRICS")
 
-        match_rate = (total_retrieved_matches / total_retrieved) * 100
+    for metric, values in metric_results.items():
 
-        print(f"Retrieved label match rate   : {match_rate:.2f}%")
+        average = sum(values) / len(values) if values else 0.0
+
+        print(f"{metric.capitalize()}@{TOP_K}: {average:.4f}")
 
     print("\nValidation completed.")
 
 
 # ============================================================
-# 10. ENTRY POINT
+# 14. ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
@@ -451,11 +645,8 @@ if __name__ == "__main__":
     try:
         main()
 
-    except Exception as error:
+    except Exception:
 
-        logger.exception(
-            "Label validation failed: %s",
-            error,
-        )
+        logger.exception("Label validation failed.")
 
         raise SystemExit(1)
